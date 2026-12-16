@@ -10,7 +10,8 @@ Supported on the device side: __device__ helpers (templated too), templated
 kernels, static and extern __shared__ memory, barriers, warp shuffles and
 votes, int/uint/float atomics and cuda::atomic_ref, __constant__ symbols,
 printf and assert, cooperative groups (block, tiles), cub::BlockReduce, fp16,
-texture and surface objects, common math intrinsics.
+texture and surface objects, __shared__ inside helpers (called from kernels),
+common math intrinsics. `--module` writes a driver-API module instead.
 
 ponytail: brace/regex matching, not a real C++ parser. Template kernels need
 explicit <args> at launch; no __constant__ inside __device__ helpers, no
@@ -191,10 +192,15 @@ def uses(body, name):
     return re.search(rf"\b{name}\b", body) is not None
 
 
+def call_re(name):
+    """A call to `name`, with optional explicit template args (group 1)."""
+    return re.compile(rf"\b{name}\s*(<[^;{{}}()]*?>)?\s*\(")
+
+
 def add_builtin_args(body, fns):
     """Calls to helpers that read threadIdx & co. get the builtins appended."""
     for f in fns:
-        pat, i = re.compile(rf"\b{f}\s*\("), 0
+        pat, i = call_re(f), 0
         while m := pat.search(body, i):
             end = match(body, m.end() - 1, "(", ")")
             extra = (", " if body[m.end():end - 1].strip() else "") + ", ".join(BUILTIN_NAMES)
@@ -274,6 +280,48 @@ def take_device_fns(src):
     return host + src[i:], fns
 
 
+SHARED_DECL = re.compile(r"(?<!extern )(?:static\s+)?__shared__\s+(?:__align__\(\d+\)\s*)?([^;=(){}\n]+?)[ \t]+(\w+)[ \t]*((?:\[[^\]\n]*\])*)[ \t]*;")
+
+
+def take_helper_shared(fn):
+    """Metal only allows threadgroup variables at kernel scope. A helper's
+    __shared__ variables move into a struct (templated like the helper) that
+    each calling kernel declares once and passes by reference."""
+    fn["shared"] = SHARED_DECL.findall(fn["body"])
+    if fn["shared"]:
+        fn["body"] = SHARED_DECL.sub(lambda m: same_lines(m.group(0), ""), fn["body"])
+
+
+def shared_struct(fn):
+    tmpl = (fn.get("tmpl") or "").strip()
+    fields = " ".join(f"{' '.join(t.split())} {n}{d};" for t, n, d in fn["shared"])
+    return (f"template <{tmpl}> " if tmpl else "") + f"struct __silly_sh_{fn['name']} {{ {fields} }};\n"
+
+
+def add_shared_args(body, helpers, where):
+    """Calls to helpers with __shared__ state get kernel-scope storage appended,
+    one instance per helper instantiation (as CUDA has one per block)."""
+    decls = {}
+    for f in helpers:
+        if not f["shared"]:
+            continue
+        templated = bool((f.get("tmpl") or "").strip())
+        pat, i = call_re(f["name"]), 0
+        while m := pat.search(body, i):
+            if where != "kernel":
+                die(f"{where}: calls __device__ '{f['name']}', which has __shared__ variables; "
+                    "only kernels may call such helpers")
+            if templated and not m.group(1):
+                die(f"call to '{f['name']}' needs explicit template args (it has __shared__ variables)")
+            ty = f"__silly_sh_{f['name']}{' '.join((m.group(1) or '').split())}"
+            var = decls.setdefault(ty, f"__silly_sh{len(decls)}")
+            end = match(body, m.end() - 1, "(", ")")
+            extra = (", " if body[m.end():end - 1].strip() else "") + var
+            body = body[:end - 1] + extra + body[end - 1:]
+            i = m.end()
+    return body, "".join(f"threadgroup {ty} {var};\n" for ty, var in decls.items())
+
+
 def device_fn_msl(fn, needs_builtins):
     # Pointer params become template params so one helper works on device,
     # threadgroup and constant memory; references are thread-local.
@@ -287,11 +335,18 @@ def device_fn_msl(fn, needs_builtins):
             params.append(f"thread {t} {n}")
         else:
             params.append(f"{t} {n}")
+    body, pre = fn["body"], ""
+    if fn["shared"]:
+        names = [n for _, _, n, _ in template_params(fn.get("tmpl"))]
+        params.append(f"threadgroup __silly_sh_{fn['name']}{'<' + ', '.join(names) + '>' if names else ''}& __silly_sh")
+        body = "{ " + "".join(f"threadgroup decltype(__silly_sh.{n})& {n} = __silly_sh.{n}; "
+                              for _, n, _ in fn["shared"]) + body[1:]
+        pre = shared_struct(fn)
     if fn["name"] in needs_builtins:
         params += BUILTIN_PARAMS
     tparams = ([fn["tmpl"]] if (fn.get("tmpl") or "").strip() else []) + tparams
     head = f"template <{', '.join(tparams)}> " if tparams else ""
-    return f"{head}{fn['ret']} {fn['name']}({', '.join(params)}) {device_code(fn['body'], needs_builtins)}\n"
+    return f"{pre}{head}{fn['ret']} {fn['name']}({', '.join(params)}) {device_code(body, needs_builtins)}\n"
 
 
 def builtin_users(fns):
@@ -301,7 +356,7 @@ def builtin_users(fns):
     while changed:
         changed = False
         for f in fns:
-            if f["name"] not in need and any(re.search(rf"\b{g}\s*\(", f["body"]) for g in need):
+            if f["name"] not in need and any(call_re(g).search(f["body"]) for g in need):
                 need.add(f["name"])
                 changed = True
     return need
@@ -376,12 +431,16 @@ def rewrite_textures(body, params):
     return body, kinds
 
 
+TEXTURE_TYPES = ("cudaTextureObject_t", "CUtexObject")
+SURFACE_TYPES = ("cudaSurfaceObject_t", "CUsurfObject")
+
+
 def kernel_param(i, t, n, kinds):
-    if t in ("cudaTextureObject_t", "cudaSurfaceObject_t"):
+    if t in TEXTURE_TYPES + SURFACE_TYPES:
         if n not in kinds:
             die(f"texture/surface parameter '{n}' must be read with tex*/surf* calls in the kernel itself")
         decl = f"{kinds[n]} {n} [[texture({i})]]"
-        if t == "cudaTextureObject_t" and not kinds[n].startswith("texture_buffer"):
+        if t in TEXTURE_TYPES and not kinds[n].startswith("texture_buffer"):
             decl += f", sampler {n}__s [[sampler({i})]], constant __silly_texinfo& {n}__i [[buffer({i})]]"
         return decl
     if "*" in t:  # CUDA's 3-component vectors are tightly packed (12 bytes for float3); Metal's aren't
@@ -412,7 +471,8 @@ def kernel_msl(name, params, body, consts, helpers, tdecls=""):
         body = EXTERN_SHARED.sub("", body)
     args += BUILTIN_ARGS
     body = rewrite_cub(body)
-    body = "{\n" + tdecls + prologue + device_code(body, builtin_users(helpers))[1:]
+    body, shared = add_shared_args(body, helpers, "kernel")
+    body = "{\n" + tdecls + prologue + shared + device_code(body, builtin_users(helpers))[1:]
     return f"kernel void {name}({', '.join(args)}) {body}\n"
 
 
@@ -529,14 +589,18 @@ def instantiate(tparams, args_text, name):
     return prologue, types
 
 
-def translate(src, path="input.cu"):
-    """Return (host C++ source, {kernel name: MSL source})."""
+def translate(src, path="input.cu", info=None):
+    """Return (host C++ source, {kernel name: MSL source}). `info`, if given, gets
+    each kernel's (params, used __constant__ symbols) and the printf formats."""
     src = inline_kernel_headers(src, path)
     consts = [(" ".join(t.split()), n, d) for t, n, d in CONSTANT.findall(src)]
     src, helpers = take_device_fns(src)
     fmts = {}  # printf/assert format id -> string
     for f in helpers:
         f["body"] = rewrite_io(f["body"], fmts, path, f["name"], f["line"])
+        take_helper_shared(f)
+    for f in helpers:
+        add_shared_args(f["body"], helpers, f"__device__ '{f['name']}'")
     for f in helpers:
         if any(uses(f["body"], n) for _, n, _ in consts):
             die(f"__device__ '{f['name']}': __constant__ inside helpers unsupported, use it in the kernel")
@@ -621,6 +685,8 @@ def translate(src, path="input.cu"):
         call = f"silly_launch(__silly_k_{name}, dim3({cfg[0]}), dim3({cfg[1]}), {smem}, {stream}, {{{', '.join(packed)}}})"
         out += host[i:m.start()] + same_lines(host[m.start():aend], call)
         i = aend
+    if info is not None:
+        info.update(kernels=kernels, fmts=fmts)
     table = "".join(f"{{{k}u, {json.dumps(v, ensure_ascii=False)}}}, " for k, v in fmts.items())
     header = ('#include "cuda_runtime.h"\n'
               + (f"static const silly_format __silly_fmts[] = {{{table}}};\n" if fmts else
@@ -683,10 +749,57 @@ def compile_cu(src, path):
     return embed(host, build_metallibs(msl, path))
 
 
+SCALAR_SIZES = {1: "char signed_char unsigned_char uchar bool int8_t uint8_t",
+                2: "short unsigned_short ushort half __half int16_t uint16_t",
+                4: "int unsigned unsigned_int uint float int32_t uint32_t",
+                8: "long unsigned_long long_long unsigned_long_long size_t ptrdiff_t double int64_t uint64_t CUdeviceptr"}
+SCALAR_SIZES = {name: size for size, names in SCALAR_SIZES.items() for name in names.split()}
+
+
+def param_layout(t):
+    """(size, alignment, kind) of a kernel parameter, as the host packs it."""
+    if t in TEXTURE_TYPES:
+        return 8, 8, "texture"
+    if t in SURFACE_TYPES:
+        return 8, 8, "surface"
+    if "*" in t:
+        return 8, 8, "pointer"
+    base = "_".join(w for w in t.split() if w not in ("const", "volatile"))
+    if base in SCALAR_SIZES:
+        return SCALAR_SIZES[base], SCALAR_SIZES[base], "value"
+    m = re.fullmatch(r"(\w+?)([1234])", base)
+    elem = {"char": 1, "uchar": 1, "short": 2, "ushort": 2, "half": 2, "int": 4, "uint": 4, "float": 4,
+            "long": 8, "ulong": 8, "longlong": 8, "ulonglong": 8, "double": 8}.get(m.group(1)) if m else None
+    if not elem:
+        die(f"cannot lay out kernel parameter type '{t}' for a module (use scalars, vectors or pointers)")
+    n = int(m.group(2))
+    return n * elem, elem if n == 3 else min(n * elem, 16), "value"
+
+
+def module(src, path):
+    """Driver-API module (what nvcc -fatbin/-cubin/-ptx would produce): each
+    kernel's Metal source, its precompiled library and its parameter layout."""
+    import base64
+    info = {}
+    _, msl = translate(src, path, info)
+    libs = build_metallibs(msl, path) or {}
+    kernels = {}
+    for name, (params, used) in info["kernels"].items():
+        if used:
+            die(f"kernel '{name}': __constant__ symbols are not supported in driver-API modules")
+        kernels[name] = dict(msl=msl[name], lib=base64.b64encode(libs[name]).decode() if name in libs else None,
+                             params=[dict(zip(("size", "align", "kind"), param_layout(t))) for t, _ in params])
+    fmts = {str(k): v for k, v in info["fmts"].items()}
+    return "SILLYMOD1\n" + json.dumps(dict(kernels=kernels, formats=fmts), ensure_ascii=False)
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 4 or sys.argv[2] != "-o":
-        die("usage: sillycc.py input.cu -o output.cpp")
-    with open(sys.argv[1]) as f:
-        host = compile_cu(f.read(), sys.argv[1])
-    with open(sys.argv[3], "w") as f:
-        f.write(host)
+    args = sys.argv[1:]
+    as_module = args[:1] == ["--module"]
+    args = args[1:] if as_module else args
+    if len(args) != 3 or args[1] != "-o":
+        die("usage: sillycc.py [--module] input.cu -o output")
+    with open(args[0]) as f:
+        out = (module if as_module else compile_cu)(f.read(), args[0])
+    with open(args[2], "w") as f:
+        f.write(out)

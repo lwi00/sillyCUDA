@@ -3,7 +3,8 @@ project(sillyCUDA LANGUAGES CXX OBJCXX)
 set(CMAKE_CXX_STANDARD 17)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
-add_library(sillycuda STATIC src/runtime.mm)
+add_library(sillycuda STATIC src/runtime.mm src/driver.mm)
+target_compile_definitions(sillycuda PRIVATE SILLY_TOOLS_DIR="${PROJECT_SOURCE_DIR}/tools")
 target_include_directories(sillycuda PUBLIC include)
 target_compile_options(sillycuda PRIVATE -fobjc-arc)
 target_link_libraries(sillycuda PUBLIC "-framework Metal" "-framework Foundation" "-framework IOKit")
@@ -26,6 +27,15 @@ endforeach()
 # Device printf output must reach stdout (it is printed at the next sync).
 set_tests_properties(cuda_device_lib PROPERTIES PASS_REGULAR_EXPRESSION "thread 5 of 96: \\(device string\\) 1\\.50.*PASS")
 
+# Driver API + NVRTC: kernels built into a module the host loads at run time.
+set(module ${CMAKE_CURRENT_BINARY_DIR}/driver_kernels.fatbin)
+add_custom_command(OUTPUT ${module}
+  COMMAND Python3::Interpreter ${PROJECT_SOURCE_DIR}/tools/sillycc.py --module ${PROJECT_SOURCE_DIR}/tests/driver_kernels.cu -o ${module}
+  DEPENDS tests/driver_kernels.cu ${PROJECT_SOURCE_DIR}/tools/sillycc.py ${PROJECT_SOURCE_DIR}/tools/silly_device.metal)
+add_executable(driver_api tests/driver_api.cpp ${module})
+target_link_libraries(driver_api sillycuda)
+add_test(NAME driver_api COMMAND driver_api ${module})
+
 # The nvcc-style driver, end to end: build an unmodified sample and run it.
 set(NVCC ${PROJECT_SOURCE_DIR}/tools/sillynvcc)
 add_test(NAME sillynvcc_sample
@@ -40,5 +50,11 @@ set_tests_properties(sillynvcc_bad_kernel PROPERTIES PASS_REGULAR_EXPRESSION "ba
 add_executable(metal_shader tests/metal_shader.cpp)
 target_link_libraries(metal_shader sillycuda)
 add_test(NAME metal_shader COMMAND metal_shader ${PROJECT_SOURCE_DIR}/tests/vector_add.metal)
+# Same compiler sillycc uses: SILLYCC_METAL (at configure time) or xcrun's.
+if(DEFINED ENV{SILLYCC_METAL})
+  set(METAL_COMPILER $ENV{SILLYCC_METAL})
+else()
+  set(METAL_COMPILER xcrun metal)
+endif()
 add_test(NAME metal_offline_compile
-  COMMAND xcrun metal -c ${PROJECT_SOURCE_DIR}/tests/vector_add.metal -o ${CMAKE_CURRENT_BINARY_DIR}/vector_add.air)
+  COMMAND ${METAL_COMPILER} -c ${PROJECT_SOURCE_DIR}/tests/vector_add.metal -o ${CMAKE_CURRENT_BINARY_DIR}/vector_add.air)

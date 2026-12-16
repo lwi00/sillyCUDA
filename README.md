@@ -50,10 +50,15 @@ Currently, the project is in the **initial development phase**.
 | Cooperative groups (block, tiles), `cub::BlockReduce`, `cuda::atomic_ref` | ✅ Done |
 | fp16 (`half`, `half2`) | ✅ Done |
 | Textures and surfaces (arrays, pitched, linear, layered, cubemap, 3D) | ✅ Done |
+| Driver API (`cuda.h`: modules, `cuLaunchKernel`, arrays, texture objects) | ✅ Done |
+| NVRTC (runtime compilation of CUDA source) | ✅ Done |
 | Grid-wide sync / cooperative launch | ❌ Metal can't guarantee co-resident blocks |
+| Virtual memory management (`cuMemMap` & co.) | ❌ Metal can't map memory at chosen addresses |
 | Double precision in kernels | ❌ Apple GPUs have no fp64 |
 
-Of NVIDIA's 37 `cuda-samples` intro programs, 21 build and pass unmodified, and 2 more correctly waive (simpleP2P needs 2 GPUs, simpleAttributes needs persisting L2). The rest need the driver API (`cuda.h`), OpenGL, MPI, OpenMP (`brew install libomp`), multi-process IPC, or fp64.
+Of NVIDIA's 37 `cuda-samples` intro programs, 26 build and pass unmodified, and 3 more correctly waive (simpleP2P needs 2 GPUs, simpleAttributes needs persisting L2, vectorAddMMAP needs virtual memory management). The rest need OpenGL, MPI, OpenMP (`brew install libomp`), multi-process IPC, fp64, or prebuilt NVIDIA PTX.
+
+Driver-API programs load kernels from a module: `sillynvcc -fatbin kernels.cu -o kernels.fatbin` (also `-cubin`/`-ptx`) writes one that `cuModuleLoad` accepts; NVRTC produces the same format at run time.
 
 If `xcrun metal` reports a missing Metal Toolchain (common right after an Xcode update), run `xcodebuild -downloadComponent MetalToolchain`, or point `SILLYCC_METAL` at a `metal` binary. Without one, kernels still work but compile at first launch instead of at build time.
 

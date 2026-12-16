@@ -4,6 +4,7 @@
     sillynvcc vectorAdd.cu -o vectorAdd        # build
     sillynvcc vectorAdd.cu -o vectorAdd -run   # build and run
     sillynvcc -c kernels.cu -o kernels.o       # compile only
+    sillynvcc -fatbin kernels.cu -o k.fatbin   # driver-API module (cuModuleLoad)
 
 .cu files go through sillycc; their kernels are compiled by the Metal compiler
 at build time so device-code errors show up here, like nvcc. GPU-architecture
@@ -21,7 +22,7 @@ sys.path.insert(0, TOOLS)
 import sillycc  # noqa: E402
 
 INCLUDE = os.path.join(ROOT, "include")
-RUNTIME = os.path.join(ROOT, "src", "runtime.mm")
+RUNTIME = [os.path.join(ROOT, "src", n) for n in ("runtime.mm", "driver.mm")]
 FRAMEWORKS = ["-framework", "Metal", "-framework", "Foundation", "-framework", "IOKit"]
 # Flags that only matter to NVIDIA toolchains. Value-taking ones also eat their next arg.
 IGNORED_WITH_VALUE = {"-arch", "--gpu-architecture", "-gencode", "--generate-code", "-code", "--gpu-code",
@@ -29,7 +30,7 @@ IGNORED_WITH_VALUE = {"-arch", "--gpu-architecture", "-gencode", "--generate-cod
 IGNORED_PREFIXES = ("-arch=", "--gpu-architecture=", "-gencode=", "--generate-code=", "-code=", "-ccbin=",
                     "-maxrregcount=", "-Xptxas=", "--ptxas-options=", "--expt-", "-lineinfo", "--use_fast_math",
                     "-use_fast_math", "-rdc", "--relocatable-device-code", "-Wno-deprecated-gpu-targets", "-m64",
-                    "-cudart", "--cudart", "-lcudart", "-lcuda", "-G", "--resource-usage", "-t=", "--threads=")
+                    "-cudart", "--cudart", "-lcudart", "-lcuda", "-lnvrtc", "-G", "--resource-usage", "-t=", "--threads=")
 WITH_VALUE = {"-o", "-I", "-D", "-U", "-L", "-l", "-x", "-Xcompiler", "-Xlinker", "-include", "-std"}
 
 
@@ -46,7 +47,7 @@ def run(cmd):
 
 
 def parse(argv):
-    o = dict(out=None, compile_only=False, run=False, run_args=[], inputs=[], flags=[], link=[], force_cu=False)
+    o = dict(out=None, compile_only=False, module=False, run=False, run_args=[], inputs=[], flags=[], link=[], force_cu=False)
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -59,6 +60,8 @@ def parse(argv):
             continue
         if a in ("-c", "--compile"):
             o["compile_only"] = True
+        elif a in ("-fatbin", "--fatbin", "-cubin", "--cubin", "-ptx", "--ptx"):
+            o["module"] = True  # driver-API module: kernels only, loaded with cuModuleLoad*
         elif a in ("-run", "--run"):
             o["run"] = True
         elif a in ("-run-args", "--run-args"):
@@ -95,20 +98,25 @@ def parse(argv):
     return o
 
 
-def runtime_object(cxx):
-    """Compile the runtime once per runtime/header version; reuse the cached object."""
-    h = hashlib.sha1()
-    for p in (RUNTIME, os.path.join(INCLUDE, "cuda_runtime.h")):
-        with open(p, "rb") as f:
-            h.update(f.read())
-    cache = os.path.join(os.path.expanduser("~/Library/Caches/sillycuda"))
-    obj = os.path.join(cache, f"runtime-{h.hexdigest()[:16]}.o")
-    if not os.path.exists(obj):
-        os.makedirs(cache, exist_ok=True)
-        tmp = obj + f".{os.getpid()}.tmp"
-        run([cxx, "-x", "objective-c++", "-std=c++17", "-O2", "-fobjc-arc", "-I", INCLUDE, "-c", RUNTIME, "-o", tmp])
-        os.replace(tmp, obj)  # atomic: concurrent builds never see a half-written object
-    return obj
+def runtime_objects(cxx):
+    """Compile the runtime and driver API once per source/header version; reuse the cached objects."""
+    tools = os.path.join(ROOT, "tools")
+    objs = []
+    for src in RUNTIME:
+        h = hashlib.sha1(tools.encode())
+        for p in (src, *(os.path.join(INCLUDE, n) for n in ("cuda_runtime.h", "cuda.h", "nvrtc.h"))):
+            with open(p, "rb") as f:
+                h.update(f.read())
+        cache = os.path.join(os.path.expanduser("~/Library/Caches/sillycuda"))
+        obj = os.path.join(cache, f"{os.path.basename(src)[:-3]}-{h.hexdigest()[:16]}.o")
+        if not os.path.exists(obj):
+            os.makedirs(cache, exist_ok=True)
+            tmp = obj + f".{os.getpid()}.tmp"
+            run([cxx, "-x", "objective-c++", "-std=c++17", "-O2", "-fobjc-arc", "-I", INCLUDE,
+                 f'-DSILLY_TOOLS_DIR="{tools}"', "-c", src, "-o", tmp])
+            os.replace(tmp, obj)  # atomic: concurrent builds never see a half-written object
+        objs.append(obj)
+    return objs
 
 
 def openmp(o):
@@ -127,6 +135,15 @@ def main():
     if not o["inputs"]:
         die("no input files")
     openmp(o)
+    if o["module"]:
+        if len(o["inputs"]) != 1:
+            die("-fatbin/-cubin/-ptx take a single .cu input")
+        src = o["inputs"][0]
+        with open(src) as f:
+            mod = sillycc.module(f.read(), src)
+        with open(o["out"] or os.path.splitext(os.path.basename(src))[0] + ".fatbin", "w") as f:
+            f.write(mod)
+        return
     cxx = os.environ.get("CXX", "clang++")
     base = ["-std=c++17", "-I", INCLUDE, "-D__CUDACC__", "-D__NVCC__"]
     if any(f.startswith("-std=") for f in o["flags"]):
@@ -160,7 +177,7 @@ def main():
             return
 
         out = o["out"] or "a.out"
-        run([cxx, *objects, runtime_object(cxx), *FRAMEWORKS, *o["link"], "-o", out])
+        run([cxx, *objects, *runtime_objects(cxx), *FRAMEWORKS, *o["link"], "-o", out])
 
     if o["run"]:
         exe = out if os.path.dirname(out) else os.path.join(".", out)

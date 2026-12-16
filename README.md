@@ -45,12 +45,17 @@ Currently, the project is in the **initial development phase**.
 | Simple math operations | ✅ Planned |
 | Templated kernels (explicit `<args>` at launch) | ✅ Done |
 | Shared memory, atomics, warp shuffles and votes | ✅ Done |
-| Streams, events, host callbacks | ✅ Done |
-| Texture memory | ❌ Out of scope |
-| Cooperative groups, device `printf`, fp16 intrinsics | ❌ Not yet |
-| Highly optimized cuBLAS libraries | ❌ Out of scope |
+| Streams, events, host callbacks, `cudaLaunchKernel` | ✅ Done |
+| Device `printf` and `assert` | ✅ Done |
+| Cooperative groups (block, tiles), `cub::BlockReduce`, `cuda::atomic_ref` | ✅ Done |
+| fp16 (`half`, `half2`) | ✅ Done |
+| Textures and surfaces (arrays, pitched, linear, layered, cubemap, 3D) | ✅ Done |
+| Grid-wide sync / cooperative launch | ❌ Metal can't guarantee co-resident blocks |
+| Double precision in kernels | ❌ Apple GPUs have no fp64 |
 
-Of NVIDIA's 37 `cuda-samples` intro programs, 9 build and pass unmodified: vectorAdd, matrixMul, asyncAPI, simpleStreams, simpleCallback, simpleMultiCopy, simpleZeroCopy, simpleVoteIntrinsics, systemWideAtomics. simpleP2P is waived (needs 2 GPUs). The rest need textures, cooperative groups, the driver API (`cuda.h`), CUB, OpenGL, MPI or OpenMP.
+Of NVIDIA's 37 `cuda-samples` intro programs, 21 build and pass unmodified, and 2 more correctly waive (simpleP2P needs 2 GPUs, simpleAttributes needs persisting L2). The rest need the driver API (`cuda.h`), OpenGL, MPI, OpenMP (`brew install libomp`), multi-process IPC, or fp64.
+
+If `xcrun metal` reports a missing Metal Toolchain (common right after an Xcode update), run `xcodebuild -downloadComponent MetalToolchain`, or point `SILLYCC_METAL` at a `metal` binary. Without one, kernels still work but compile at first launch instead of at build time.
 
 **Target Performance:** ~50% of native Metal execution speed.
 

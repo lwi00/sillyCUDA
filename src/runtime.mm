@@ -16,6 +16,8 @@
 #include <mach/mach_vm.h>
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <string>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -81,12 +83,22 @@ static CUstream_st* newStream(bool blocking) {
     return s;
 }
 
+// Device printf/assert buffer, bound to every kernel at index 30 (see
+// tools/silly_device.metal): [0] assert flag, [1] words used, [2...] records.
+static const uint32_t kPrintfWords = 1u << 20;
+static id<MTLBuffer> statusBuf;
+static std::map<unsigned, const char*> formats;  // format id -> text
+
 static bool init() {
     if (!dev) {
         dev = MTLCreateSystemDefaultDevice();
-        if (dev) legacy = newStream(true);
+        if (!dev) return false;
+        legacy = newStream(true);
+        statusBuf = [dev newBufferWithLength:(2 + kPrintfWords) * 4 options:MTLResourceStorageModeShared];
+        memset(statusBuf.contents, 0, 8);
+        atexit([] { cudaDeviceSynchronize(); });  // like CUDA's teardown: print pending device output
     }
-    return dev != nil;
+    return true;
 }
 
 static CUstream_st* S(cudaStream_t s) { return s ? s : legacy; }
@@ -188,7 +200,78 @@ static Wait flush(CUstream_st* s) {
     return {s->done, s->signaled, s->last};
 }
 
+// One printf conversion with the value a kernel recorded ({tag, lo, hi}, see silly_device.metal).
+static std::string formatOne(std::string spec, char conv, const uint32_t* v) {
+    spec.erase(std::remove_if(spec.begin(), spec.end(), [](char c) { return strchr("hlLqjzt", c); }), spec.end());
+    spec.pop_back();  // conversion char; re-added with our own length modifier
+    uint64_t bits = v[1] | (uint64_t)v[2] << 32;
+    bool isFloat = v[0] == 5;
+    float f;
+    memcpy(&f, &v[1], 4);
+    int64_t sv = v[0] == 1 ? (int32_t)v[1] : v[0] == 2 ? (int64_t)v[1] : isFloat ? (int64_t)f : (int64_t)bits;
+    char buf[512];
+    if (strchr("diuoxXc", conv)) {
+        if (conv == 'c') snprintf(buf, sizeof buf, (spec + "c").c_str(), (int)sv);
+        else snprintf(buf, sizeof buf, (spec + "ll" + conv).c_str(), (long long)sv);
+    } else if (strchr("fFeEgGaA", conv)) {
+        snprintf(buf, sizeof buf, (spec + conv).c_str(), isFloat ? (double)f : (double)sv);
+    } else if (conv == 'p') {
+        snprintf(buf, sizeof buf, "%p", (void*)bits);
+    } else if (conv == 's') {
+        snprintf(buf, sizeof buf, (spec + "s").c_str(), "(device string)");  // ponytail: strings aren't copied
+    } else {
+        return spec + conv;
+    }
+    return buf;
+}
+
+static void printRecord(const char* fmt, const uint32_t* args, unsigned nargs) {
+    std::string out;
+    unsigned k = 0;
+    for (const char* p = fmt; *p;) {
+        if (*p != '%') {
+            out += *p++;
+        } else if (p[1] == '%') {
+            out += '%';
+            p += 2;
+        } else {
+            const char* start = p++;
+            while (*p && strchr("-+ #0", *p)) p++;
+            while (isdigit((unsigned char)*p) || *p == '.') p++;
+            while (*p && strchr("hlLqjzt", *p)) p++;
+            char conv = *p ? *p++ : 0;
+            std::string spec(start, p);
+            out += k < nargs ? formatOne(spec, conv, args + 3 * k++) : spec;
+        }
+    }
+    fputs(out.c_str(), stdout);
+}
+
+// Print what kernels recorded, once no kernel can still be writing; a failed
+// device assert becomes cudaErrorAssert.
+static void drainDeviceOutput() {
+    if (!statusBuf) return;
+    for (CUstream_st* s : streams)
+        if (busy(s)) return;
+    uint32_t* w = (uint32_t*)statusBuf.contents;
+    uint32_t used = std::min(w[1], kPrintfWords);
+    for (uint32_t at = 0; at + 2 <= used;) {
+        const uint32_t* r = w + 2 + at;
+        if (at + 2 + 3 * r[1] > used) break;
+        auto f = formats.find(r[0]);
+        if (f != formats.end()) printRecord(f->second, r + 2, r[1]);
+        at += 2 + 3 * r[1];
+    }
+    if (used) fflush(stdout);
+    w[1] = 0;
+    if (w[0]) {
+        w[0] = 0;
+        asyncError.store(cudaErrorAssert);
+    }
+}
+
 static cudaError_t collectAsyncError() {
+    drainDeviceOutput();
     int e = asyncError.exchange(cudaSuccess);
     if (e != cudaSuccess) lastError = (cudaError_t)e;
     return lastError;
@@ -372,6 +455,315 @@ static cudaError_t fill(void* ptr, int value, size_t n, cudaStream_t st, bool sy
 
 cudaError_t cudaMemset(void* ptr, int value, size_t n) { return fill(ptr, value, n, 0, true); }
 cudaError_t cudaMemsetAsync(void* ptr, int value, size_t n, cudaStream_t s) { return fill(ptr, value, n, s, false); }
+
+// ---- pitched memory and 2D copies ----
+// Device memory is host-visible, so synchronous 2D copies wait for the legacy
+// stream (like cudaMemcpy) and then let the CPU copy the rows.
+
+static bool waitLegacy() {
+    Wait w;
+    {
+        LOCK;
+        if (!init()) return false;
+        w = flush(legacy);
+    }
+    waitFor(w);
+    return true;
+}
+
+cudaError_t cudaMallocPitch(void** ptr, size_t* pitch, size_t widthBytes, size_t height) {
+    *pitch = (widthBytes + 255) & ~(size_t)255;  // Metal linear textures want aligned rows
+    return cudaMalloc(ptr, *pitch * (height ? height : 1));
+}
+
+cudaError_t cudaMemcpy2D(void* dst, size_t dpitch, const void* src, size_t spitch, size_t widthBytes, size_t height,
+                         cudaMemcpyKind) {
+    if (widthBytes > dpitch || widthBytes > spitch) return fail(cudaErrorInvalidValue);
+    if (!waitLegacy()) return fail(cudaErrorNoDevice);
+    for (size_t y = 0; y < height; y++) memcpy((char*)dst + y * dpitch, (const char*)src + y * spitch, widthBytes);
+    return cudaSuccess;
+}
+
+cudaError_t cudaMemset2D(void* ptr, size_t pitch, int value, size_t widthBytes, size_t height) {
+    if (widthBytes > pitch) return fail(cudaErrorInvalidValue);
+    if (!waitLegacy()) return fail(cudaErrorNoDevice);
+    for (size_t y = 0; y < height; y++) memset((char*)ptr + y * pitch, value, widthBytes);
+    return cudaSuccess;
+}
+
+// ---- CUDA arrays, textures, surfaces ----
+
+struct CUarray_st {
+    id<MTLTexture> tex;
+    cudaChannelFormatDesc desc;
+    size_t elem;  // bytes per element
+};
+struct CUtexObject_st {
+    id<MTLTexture> tex;
+    id<MTLSamplerState> smp;
+    uint32_t normalized;  // kernels divide unnormalized coordinates by the size
+};
+struct CUsurfObject_st {
+    id<MTLTexture> tex;
+};
+
+static int channels(const cudaChannelFormatDesc& d) { return (d.x > 0) + (d.y > 0) + (d.z > 0) + (d.w > 0); }
+
+// normalized: integer formats read as [0,1] / [-1,1] floats (cudaReadModeNormalizedFloat).
+static MTLPixelFormat pixelFormat(const cudaChannelFormatDesc& d, bool normalized) {
+    int n = channels(d), slot = n == 1 ? 0 : n == 2 ? 1 : n == 4 ? 2 : -1;
+    if (slot < 0) return MTLPixelFormatInvalid;  // Metal has no 3-channel formats
+    static const MTLPixelFormat f16[] = {MTLPixelFormatR16Float, MTLPixelFormatRG16Float, MTLPixelFormatRGBA16Float};
+    static const MTLPixelFormat f32[] = {MTLPixelFormatR32Float, MTLPixelFormatRG32Float, MTLPixelFormatRGBA32Float};
+    static const MTLPixelFormat s8[] = {MTLPixelFormatR8Sint, MTLPixelFormatRG8Sint, MTLPixelFormatRGBA8Sint};
+    static const MTLPixelFormat s8n[] = {MTLPixelFormatR8Snorm, MTLPixelFormatRG8Snorm, MTLPixelFormatRGBA8Snorm};
+    static const MTLPixelFormat u8[] = {MTLPixelFormatR8Uint, MTLPixelFormatRG8Uint, MTLPixelFormatRGBA8Uint};
+    static const MTLPixelFormat u8n[] = {MTLPixelFormatR8Unorm, MTLPixelFormatRG8Unorm, MTLPixelFormatRGBA8Unorm};
+    static const MTLPixelFormat s16[] = {MTLPixelFormatR16Sint, MTLPixelFormatRG16Sint, MTLPixelFormatRGBA16Sint};
+    static const MTLPixelFormat s16n[] = {MTLPixelFormatR16Snorm, MTLPixelFormatRG16Snorm, MTLPixelFormatRGBA16Snorm};
+    static const MTLPixelFormat u16[] = {MTLPixelFormatR16Uint, MTLPixelFormatRG16Uint, MTLPixelFormatRGBA16Uint};
+    static const MTLPixelFormat u16n[] = {MTLPixelFormatR16Unorm, MTLPixelFormatRG16Unorm, MTLPixelFormatRGBA16Unorm};
+    static const MTLPixelFormat s32[] = {MTLPixelFormatR32Sint, MTLPixelFormatRG32Sint, MTLPixelFormatRGBA32Sint};
+    static const MTLPixelFormat u32[] = {MTLPixelFormatR32Uint, MTLPixelFormatRG32Uint, MTLPixelFormatRGBA32Uint};
+    switch (d.f) {
+        case cudaChannelFormatKindFloat:
+            return d.x == 16 ? f16[slot] : d.x == 32 ? f32[slot] : MTLPixelFormatInvalid;
+        case cudaChannelFormatKindSigned:
+            return d.x == 8 ? (normalized ? s8n : s8)[slot] : d.x == 16 ? (normalized ? s16n : s16)[slot]
+                   : d.x == 32 ? s32[slot] : MTLPixelFormatInvalid;
+        case cudaChannelFormatKindUnsigned:
+            return d.x == 8 ? (normalized ? u8n : u8)[slot] : d.x == 16 ? (normalized ? u16n : u16)[slot]
+                   : d.x == 32 ? u32[slot] : MTLPixelFormatInvalid;
+        default:
+            return MTLPixelFormatInvalid;
+    }
+}
+
+static cudaError_t newArray(cudaArray_t* a, const cudaChannelFormatDesc* desc, MTLTextureType type, size_t w,
+                            size_t h, size_t d, size_t layers) {
+    LOCK;
+    if (!init()) return fail(cudaErrorNoDevice);
+    MTLPixelFormat fmt = pixelFormat(*desc, false);
+    if (!a || fmt == MTLPixelFormatInvalid || !w) return fail(cudaErrorInvalidValue);
+    MTLTextureDescriptor* td = [MTLTextureDescriptor new];
+    td.textureType = type;
+    td.pixelFormat = fmt;
+    td.width = w;
+    td.height = h ? h : 1;
+    td.depth = d ? d : 1;
+    td.arrayLength = layers ? layers : 1;
+    td.storageMode = MTLStorageModeShared;  // unified memory: the CPU copies in and out directly
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView;
+    id<MTLTexture> t = [dev newTextureWithDescriptor:td];
+    if (!t) return fail(cudaErrorMemoryAllocation);
+    *a = new CUarray_st{t, *desc, (size_t)channels(*desc) * desc->x / 8};
+    return cudaSuccess;
+}
+
+cudaError_t cudaMallocArray(cudaArray_t* a, const cudaChannelFormatDesc* desc, size_t width, size_t height, unsigned) {
+    return newArray(a, desc, height ? MTLTextureType2D : MTLTextureType1D, width, height, 0, 0);
+}
+
+cudaError_t cudaMalloc3DArray(cudaArray_t* a, const cudaChannelFormatDesc* desc, cudaExtent e, unsigned flags) {
+    if (flags & cudaArrayCubemap) {
+        if (e.width != e.height || !e.depth || e.depth % 6) return fail(cudaErrorInvalidValue);
+        bool layered = flags & cudaArrayLayered;
+        return newArray(a, desc, layered ? MTLTextureTypeCubeArray : MTLTextureTypeCube, e.width, e.width, 0,
+                        layered ? e.depth / 6 : 0);
+    }
+    if (flags & cudaArrayLayered)
+        return newArray(a, desc, e.height ? MTLTextureType2DArray : MTLTextureType1DArray, e.width, e.height, 0,
+                        e.depth);
+    if (e.depth) return newArray(a, desc, MTLTextureType3D, e.width, e.height, e.depth, 0);
+    return newArray(a, desc, e.height ? MTLTextureType2D : MTLTextureType1D, e.width, e.height, 0, 0);
+}
+
+cudaError_t cudaFreeArray(cudaArray_t a) {
+    LOCK;
+    delete a;  // command buffers retain the texture until the GPU is done with it
+    return cudaSuccess;
+}
+
+// Copy a 2D block between host-visible memory and slice `slice` of an array.
+static cudaError_t arrayBlock(cudaArray_t a, size_t x, size_t y, size_t z, size_t slice, size_t w, size_t h,
+                             size_t d, void* mem, size_t pitch, size_t imageBytes, bool toArray) {
+    if (!a) return fail(cudaErrorInvalidValue);
+    id<MTLTexture> t = a->tex;
+    if (x + w > t.width || y + h > t.height || z + d > t.depth || slice >= t.arrayLength * (t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? 6 : 1))
+        return fail(cudaErrorInvalidValue);
+    MTLRegion r = MTLRegionMake3D(x, y, z, w, h, d);
+    if (toArray)
+        [t replaceRegion:r mipmapLevel:0 slice:slice withBytes:mem bytesPerRow:pitch bytesPerImage:imageBytes];
+    else
+        [t getBytes:mem bytesPerRow:pitch bytesPerImage:imageBytes fromRegion:r mipmapLevel:0 slice:slice];
+    return cudaSuccess;
+}
+
+// cudaMemcpyToArray/FromArray treat the array as rows of width*elem bytes and
+// copy `count` bytes starting at (wOffset, hOffset), wrapping across rows.
+static cudaError_t arrayLinear(cudaArray_t a, size_t wOff, size_t row, void* mem, size_t count, bool toArray) {
+    if (!a || wOff % a->elem || count % a->elem) return fail(cudaErrorInvalidValue);
+    if (!waitLegacy()) return fail(cudaErrorNoDevice);
+    size_t rowBytes = a->tex.width * a->elem;
+    char* p = (char*)mem;
+    while (count) {
+        size_t n = std::min(count, rowBytes - wOff);
+        size_t rows = wOff == 0 ? count / rowBytes : 0;
+        cudaError_t e = rows ? arrayBlock(a, 0, row, 0, 0, a->tex.width, rows, 1, p, rowBytes, 0, toArray)
+                             : arrayBlock(a, wOff / a->elem, row, 0, 0, n / a->elem, 1, 1, p, rowBytes, 0, toArray);
+        if (e != cudaSuccess) return e;
+        size_t done = rows ? rows * rowBytes : n;
+        p += done;
+        count -= done;
+        row += rows ? rows : 1;
+        wOff = 0;
+    }
+    return cudaSuccess;
+}
+
+cudaError_t cudaMemcpyToArray(cudaArray_t dst, size_t wOff, size_t hOff, const void* src, size_t count, cudaMemcpyKind) {
+    return arrayLinear(dst, wOff, hOff, (void*)src, count, true);
+}
+
+cudaError_t cudaMemcpyFromArray(void* dst, cudaArray_const_t src, size_t wOff, size_t hOff, size_t count,
+                                cudaMemcpyKind) {
+    return arrayLinear((cudaArray_t)src, wOff, hOff, dst, count, false);
+}
+
+cudaError_t cudaMemcpy2DToArray(cudaArray_t dst, size_t wOff, size_t hOff, const void* src, size_t spitch,
+                                size_t widthBytes, size_t height, cudaMemcpyKind) {
+    if (!dst || wOff % dst->elem || widthBytes % dst->elem) return fail(cudaErrorInvalidValue);
+    if (!waitLegacy()) return fail(cudaErrorNoDevice);
+    return arrayBlock(dst, wOff / dst->elem, hOff, 0, 0, widthBytes / dst->elem, height, 1, (void*)src, spitch, 0, true);
+}
+
+cudaError_t cudaMemcpy2DFromArray(void* dst, size_t dpitch, cudaArray_const_t src, size_t wOff, size_t hOff,
+                                  size_t widthBytes, size_t height, cudaMemcpyKind) {
+    cudaArray_t a = (cudaArray_t)src;
+    if (!a || wOff % a->elem || widthBytes % a->elem) return fail(cudaErrorInvalidValue);
+    if (!waitLegacy()) return fail(cudaErrorNoDevice);
+    return arrayBlock(a, wOff / a->elem, hOff, 0, 0, widthBytes / a->elem, height, 1, dst, dpitch, 0, false);
+}
+
+cudaError_t cudaMemcpy3D(const cudaMemcpy3DParms* p) {
+    if (!p || (p->srcArray && p->dstArray)) return fail(cudaErrorNotSupported);  // ponytail: array-to-array
+    if (!waitLegacy()) return fail(cudaErrorNoDevice);
+    cudaExtent e = p->extent;
+    size_t depth = e.depth ? e.depth : 1, height = e.height ? e.height : 1;
+    if (!p->srcArray && !p->dstArray) {  // pitched memory to pitched memory: extent.width is in bytes
+        const cudaPitchedPtr &s = p->srcPtr, &d = p->dstPtr;
+        for (size_t z = 0; z < depth; z++)
+            for (size_t y = 0; y < height; y++)
+                memcpy((char*)d.ptr + ((z + p->dstPos.z) * d.ysize + y + p->dstPos.y) * d.pitch + p->dstPos.x,
+                       (const char*)s.ptr + ((z + p->srcPos.z) * s.ysize + y + p->srcPos.y) * s.pitch + p->srcPos.x,
+                       e.width);
+        return cudaSuccess;
+    }
+    bool toArray = p->dstArray != nullptr;
+    cudaArray_t a = toArray ? p->dstArray : p->srcArray;
+    const cudaPitchedPtr& m = toArray ? p->srcPtr : p->dstPtr;
+    const cudaPos& ap = toArray ? p->dstPos : p->srcPos;
+    const cudaPos& mp = toArray ? p->srcPos : p->dstPos;
+    size_t image = m.pitch * m.ysize;
+    char* base = (char*)m.ptr + mp.z * image + mp.y * m.pitch + mp.x;
+    if (a->tex.textureType == MTLTextureType3D)
+        return arrayBlock(a, ap.x, ap.y, ap.z, 0, e.width, height, depth, base, m.pitch, image, toArray);
+    for (size_t z = 0; z < depth; z++) {  // layered and cubemap arrays: one slice per layer/face
+        cudaError_t r = arrayBlock(a, ap.x, ap.y, 0, ap.z + z, e.width, height, 1, base + z * image, m.pitch, 0, toArray);
+        if (r != cudaSuccess) return r;
+    }
+    return cudaSuccess;
+}
+
+static MTLSamplerAddressMode addressMode(cudaTextureAddressMode m) {
+    switch (m) {
+        case cudaAddressModeWrap: return MTLSamplerAddressModeRepeat;
+        case cudaAddressModeMirror: return MTLSamplerAddressModeMirrorRepeat;
+        case cudaAddressModeBorder: return MTLSamplerAddressModeClampToZero;
+        default: return MTLSamplerAddressModeClampToEdge;
+    }
+}
+
+// The texture a resource describes; pitched and linear memory get a texture
+// view of their buffer (no copy, so kernels see later writes).
+static id<MTLTexture> resourceTexture(const cudaResourceDesc* r, bool normalizedRead) {
+    if (r->resType == cudaResourceTypeArray) {
+        cudaArray_t a = r->res.array.array;
+        if (!a) return nil;
+        MTLPixelFormat want = pixelFormat(a->desc, normalizedRead);
+        return want == a->tex.pixelFormat ? a->tex : [a->tex newTextureViewWithPixelFormat:want];
+    }
+    bool pitched = r->resType == cudaResourceTypePitch2D;
+    if (!pitched && r->resType != cudaResourceTypeLinear) return nil;
+    const void* ptr = pitched ? r->res.pitch2D.devPtr : r->res.linear.devPtr;
+    const cudaChannelFormatDesc& desc = pitched ? r->res.pitch2D.desc : r->res.linear.desc;
+    MTLPixelFormat fmt = pixelFormat(desc, normalizedRead);
+    NSUInteger off = 0;
+    id<MTLBuffer> buf = findBuffer(ptr, &off);
+    if (!buf || fmt == MTLPixelFormatInvalid) return nil;
+    NSUInteger align = [dev minimumLinearTextureAlignmentForPixelFormat:fmt];
+    size_t elem = (size_t)channels(desc) * desc.x / 8;
+    size_t pitch = pitched ? r->res.pitch2D.pitchInBytes : r->res.linear.sizeInBytes;
+    if (off % align || (pitched && pitch % align)) {
+        fprintf(stderr, "sillyCUDA: texture memory must be %lu-byte aligned (use cudaMallocPitch)\n", (unsigned long)align);
+        return nil;
+    }
+    MTLTextureDescriptor* td =
+        pitched ? [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:r->res.pitch2D.width
+                                                                    height:r->res.pitch2D.height mipmapped:NO]
+                : [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:fmt width:pitch / elem
+                                                               resourceOptions:buf.resourceOptions
+                                                                         usage:MTLTextureUsageShaderRead];
+    td.storageMode = buf.storageMode;
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    size_t rowBytes = pitched ? pitch : ((pitch + align - 1) / align) * align;
+    return [buf newTextureWithDescriptor:td offset:off bytesPerRow:rowBytes];
+}
+
+cudaError_t cudaCreateTextureObject(cudaTextureObject_t* t, const cudaResourceDesc* res, const cudaTextureDesc* td,
+                                    const void*) {
+    LOCK;
+    if (!init()) return fail(cudaErrorNoDevice);
+    if (!t || !res || !td) return fail(cudaErrorInvalidValue);
+    id<MTLTexture> tex = resourceTexture(res, td->readMode == cudaReadModeNormalizedFloat);
+    if (!tex) return fail(cudaErrorInvalidValue);
+    MTLSamplerDescriptor* sd = [MTLSamplerDescriptor new];
+    bool linear = td->filterMode == cudaFilterModeLinear;
+    if (linear && !dev.supports32BitFloatFiltering &&
+        (tex.pixelFormat == MTLPixelFormatR32Float || tex.pixelFormat == MTLPixelFormatRG32Float ||
+         tex.pixelFormat == MTLPixelFormatRGBA32Float)) {
+        fprintf(stderr, "sillyCUDA: this GPU can't filter 32-bit float textures; using point sampling\n");
+        linear = false;
+    }
+    sd.minFilter = sd.magFilter = linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+    sd.sAddressMode = addressMode(td->addressMode[0]);
+    sd.tAddressMode = addressMode(td->addressMode[1]);
+    sd.rAddressMode = addressMode(td->addressMode[2]);
+    sd.normalizedCoordinates = YES;  // kernels normalize CUDA's texel coordinates themselves
+    *t = new CUtexObject_st{tex, [dev newSamplerStateWithDescriptor:sd], (uint32_t)(td->normalizedCoords != 0)};
+    return cudaSuccess;
+}
+
+cudaError_t cudaDestroyTextureObject(cudaTextureObject_t t) {
+    LOCK;
+    delete t;
+    return cudaSuccess;
+}
+
+cudaError_t cudaCreateSurfaceObject(cudaSurfaceObject_t* s, const cudaResourceDesc* res) {
+    LOCK;
+    if (!init()) return fail(cudaErrorNoDevice);
+    id<MTLTexture> tex = s && res ? resourceTexture(res, false) : nil;
+    if (!tex) return fail(cudaErrorInvalidValue);
+    *s = new CUsurfObject_st{tex};
+    return cudaSuccess;
+}
+
+cudaError_t cudaDestroySurfaceObject(cudaSurfaceObject_t s) {
+    LOCK;
+    delete s;
+    return cudaSuccess;
+}
 
 // ---- synchronization ----
 
@@ -566,7 +958,8 @@ const char* cudaGetErrorName(cudaError_t e) {
         NAME(cudaSuccess) NAME(cudaErrorInvalidValue) NAME(cudaErrorMemoryAllocation)
         NAME(cudaErrorInvalidConfiguration) NAME(cudaErrorNoDevice) NAME(cudaErrorInvalidDevice)
         NAME(cudaErrorInvalidKernelImage) NAME(cudaErrorInvalidResourceHandle) NAME(cudaErrorNotReady)
-        NAME(cudaErrorLaunchFailure)
+        NAME(cudaErrorLaunchFailure) NAME(cudaErrorAssert) NAME(cudaErrorNotSupported)
+        NAME(cudaErrorCooperativeLaunchTooLarge) NAME(cudaErrorInvalidDeviceFunction)
 #undef NAME
     }
     return "cudaErrorUnknown";
@@ -584,6 +977,10 @@ const char* cudaGetErrorString(cudaError_t e) {
         case cudaErrorInvalidResourceHandle: return "invalid resource handle";
         case cudaErrorNotReady: return "device not ready";
         case cudaErrorLaunchFailure: return "unspecified launch failure";
+        case cudaErrorAssert: return "device-side assert triggered";
+        case cudaErrorInvalidDeviceFunction: return "invalid device function";
+        case cudaErrorNotSupported: return "operation not supported";
+        case cudaErrorCooperativeLaunchTooLarge: return "too many blocks in cooperative launch";
     }
     return "unknown error";
 }
@@ -687,6 +1084,7 @@ cudaError_t cudaDeviceGetAttribute(int* value, cudaDeviceAttr attr, int device) 
         case cudaDevAttrUnifiedAddressing: *value = p.unifiedAddressing; break;
         case cudaDevAttrComputeCapabilityMajor: *value = p.major; break;
         case cudaDevAttrComputeCapabilityMinor: *value = p.minor; break;
+        case cudaDevAttrCooperativeLaunch: *value = 0; break;
         case cudaDevAttrManagedMemory: *value = p.managedMemory; break;
         case cudaDevAttrGpuOverlap: *value = p.deviceOverlap; break;
         case cudaDevAttrPageableMemoryAccess: *value = p.pageableMemoryAccess; break;
@@ -732,45 +1130,49 @@ static id<MTLComputePipelineState> pipeline(silly_kernel& k) {
     return pso;
 }
 
-void silly_launch(silly_kernel& k, dim3 grid, dim3 block, size_t shared_bytes, cudaStream_t stream,
-                  std::initializer_list<silly_arg> args) {
+cudaError_t silly_launch(silly_kernel& k, dim3 grid, dim3 block, size_t shared_bytes, cudaStream_t stream,
+                         const silly_arg* args, size_t nargs) {
     LOCK;
-    if (!init()) {
-        fail(cudaErrorNoDevice);
-        return;
-    }
+    if (!init()) return fail(cudaErrorNoDevice);
     id<MTLComputePipelineState> pso = pipeline(k);
-    if (!pso) {
-        fail(cudaErrorInvalidKernelImage);
-        return;
-    }
+    if (!pso) return fail(cudaErrorInvalidKernelImage);
+    if (k.nfmts && !formats.count(k.fmts[0].id))
+        for (int f = 0; f < k.nfmts; f++) formats[k.fmts[f].id] = k.fmts[f].text;
     NSUInteger threads = (NSUInteger)block.x * block.y * block.z;
     NSUInteger shared = (shared_bytes + 15) & ~(NSUInteger)15;  // Metal wants multiples of 16
     if (!threads || !grid.x || !grid.y || !grid.z || threads > pso.maxTotalThreadsPerThreadgroup ||
         pso.staticThreadgroupMemoryLength + shared > dev.maxThreadgroupMemoryLength) {
         fprintf(stderr, "sillyCUDA: bad launch config for '%s' (%lu threads/block, %lu shared bytes)\n", k.name,
                 (unsigned long)threads, (unsigned long)(pso.staticThreadgroupMemoryLength + shared));
-        fail(cudaErrorInvalidConfiguration);
-        return;
+        return fail(cudaErrorInvalidConfiguration);
     }
 
     // Resolve pointers before touching the encoder, so a bad arg leaves no half-encoded launch.
-    id<MTLBuffer> bufs[32];
-    NSUInteger offs[32];
-    if (args.size() > 32) {
-        fail(cudaErrorInvalidValue);
-        return;
+    id<MTLBuffer> bufs[30];
+    NSUInteger offs[30];
+    if (nargs > 30) {  // index 30 is the printf/assert buffer
+        fprintf(stderr, "sillyCUDA: kernel '%s' has more than 30 arguments\n", k.name);
+        return fail(cudaErrorInvalidValue);
     }
     NSUInteger i = 0;
-    for (const silly_arg& a : args) {
+    for (const silly_arg* ap = args; ap != args + nargs; ++ap) {
+        const silly_arg& a = *ap;
         bufs[i] = nil;
         offs[i] = 0;
-        if (a.is_ptr) {
+        if (a.kind == silly_texture || a.kind == silly_surface) {
+            if (!*(void* const*)a.p) {
+                fprintf(stderr, "sillyCUDA: kernel '%s' arg %lu is a null texture/surface\n", k.name, (unsigned long)i);
+                return fail(cudaErrorInvalidValue);
+            }
+            if (a.kind == silly_texture && i >= 16) {  // Metal has 16 sampler slots
+                fprintf(stderr, "sillyCUDA: kernel '%s': texture params must be among the first 16\n", k.name);
+                return fail(cudaErrorInvalidValue);
+            }
+        } else if (a.kind == silly_pointer) {
             const void* ptr = *(const void* const*)a.p;
             if (ptr && !(bufs[i] = resolve(ptr, &offs[i]))) {
                 fprintf(stderr, "sillyCUDA: kernel '%s' arg %lu is not a valid pointer\n", k.name, (unsigned long)i);
-                fail(cudaErrorInvalidValue);
-                return;
+                return fail(cudaErrorInvalidValue);
             }
         }
         ++i;
@@ -787,8 +1189,16 @@ void silly_launch(silly_kernel& k, dim3 grid, dim3 block, size_t shared_bytes, c
     }
     [enc setThreadgroupMemoryLength:shared atIndex:0];
     i = 0;
-    for (const silly_arg& a : args) {
-        if (a.is_ptr) {
+    for (const silly_arg* ap = args; ap != args + nargs; ++ap) {
+        const silly_arg& a = *ap;
+        if (a.kind == silly_texture) {
+            CUtexObject_st* t = *(CUtexObject_st* const*)a.p;
+            [enc setTexture:t->tex atIndex:i];
+            [enc setSamplerState:t->smp atIndex:i];
+            [enc setBytes:&t->normalized length:4 atIndex:i];
+        } else if (a.kind == silly_surface) {
+            [enc setTexture:(*(CUsurfObject_st* const*)a.p)->tex atIndex:i];
+        } else if (a.kind == silly_pointer) {
             [enc setBuffer:bufs[i] offset:offs[i] atIndex:i];
         } else if (a.size <= 4096) {
             [enc setBytes:a.p length:a.size atIndex:i];
@@ -798,7 +1208,50 @@ void silly_launch(silly_kernel& k, dim3 grid, dim3 block, size_t shared_bytes, c
         }
         ++i;
     }
+    [enc setBuffer:statusBuf offset:0 atIndex:30];
     [enc dispatchThreadgroups:MTLSizeMake(grid.x, grid.y, grid.z)
         threadsPerThreadgroup:MTLSizeMake(block.x, block.y, block.z)];
     maybeSubmit(s);
+    return cudaSuccess;
+}
+
+// Filled during static initialization of translated files: a function-local
+// static is constructed on first use, whatever the TU init order.
+static std::map<const void*, silly_kernel*>& registry() {
+    static std::map<const void*, silly_kernel*> r;
+    return r;
+}
+
+bool silly_register(silly_kernel* k, const void* host_fn) {
+    registry()[host_fn] = k;
+    return true;
+}
+
+static silly_kernel* kernelFor(const void* func) {
+    auto it = registry().find(func);
+    return it == registry().end() ? nullptr : it->second;
+}
+
+cudaError_t cudaLaunchKernel(const void* func, dim3 grid, dim3 block, void** args, size_t shared, cudaStream_t s) {
+    silly_kernel* kp = kernelFor(func);
+    if (!kp) return fail(cudaErrorInvalidDeviceFunction);
+    silly_kernel& k = *kp;
+    std::vector<silly_arg> a;
+    for (int i = 0; i < k.nparams; i++) a.push_back({args[i], k.params[i].size, k.params[i].kind});
+    for (int i = 0; i < k.nsyms; i++) a.push_back(k.syms[i]);
+    return silly_launch(k, grid, block, shared, s, a.data(), a.size());
+}
+
+cudaError_t cudaFuncGetAttributes(cudaFuncAttributes* attr, const void* func) {
+    LOCK;
+    if (!init()) return fail(cudaErrorNoDevice);
+    silly_kernel* k = kernelFor(func);
+    id<MTLComputePipelineState> pso = k ? pipeline(*k) : nil;
+    if (!pso) return fail(cudaErrorInvalidDeviceFunction);
+    *attr = {};
+    attr->sharedSizeBytes = pso.staticThreadgroupMemoryLength;
+    attr->maxThreadsPerBlock = (int)pso.maxTotalThreadsPerThreadgroup;
+    attr->maxDynamicSharedSizeBytes = (int)(dev.maxThreadgroupMemoryLength - pso.staticThreadgroupMemoryLength);
+    attr->ptxVersion = attr->binaryVersion = 80;
+    return cudaSuccess;
 }

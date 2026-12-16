@@ -13,16 +13,18 @@ function(sillycuda_add_executable name cu)
   set(gen ${CMAKE_CURRENT_BINARY_DIR}/${name}.cpp)
   add_custom_command(OUTPUT ${gen}
     COMMAND Python3::Interpreter ${PROJECT_SOURCE_DIR}/tools/sillycc.py ${cu} -o ${gen}
-    DEPENDS ${cu} ${PROJECT_SOURCE_DIR}/tools/sillycc.py)
+    DEPENDS ${cu} ${PROJECT_SOURCE_DIR}/tools/sillycc.py ${PROJECT_SOURCE_DIR}/tools/silly_device.metal)
   add_executable(${name} ${gen})
   target_link_libraries(${name} sillycuda)
 endfunction()
 
 enable_testing()
-foreach(t vector_add saxpy matmul reduction tiled_matmul histogram softmax conv1d streams host_ptr threads templates)
+foreach(t vector_add saxpy matmul reduction tiled_matmul histogram softmax conv1d streams host_ptr threads templates textures device_lib)
   sillycuda_add_executable(${t} ${PROJECT_SOURCE_DIR}/tests/${t}.cu)
   add_test(NAME cuda_${t} COMMAND ${t})
 endforeach()
+# Device printf output must reach stdout (it is printed at the next sync).
+set_tests_properties(cuda_device_lib PROPERTIES PASS_REGULAR_EXPRESSION "thread 5 of 96: \\(device string\\) 1\\.50.*PASS")
 
 # The nvcc-style driver, end to end: build an unmodified sample and run it.
 set(NVCC ${PROJECT_SOURCE_DIR}/tools/sillynvcc)

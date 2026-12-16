@@ -3,16 +3,20 @@
 
 __global__ kernels (plus the __device__ helpers they share) become MSL source
 embedded in the host file; launches `k<<<grid, block, smem, stream>>>(args)`
-become silly_launch(...) calls.
+become silly_launch(...) calls. tools/silly_device.metal supplies the device
+library every kernel gets.
 
-Supported on the device side: __device__ helpers, static and extern __shared__
-memory, __syncthreads/__syncwarp, warp shuffles, int/uint/float atomics,
-__constant__ symbols (cudaMemcpyToSymbol), common float math intrinsics.
+Supported on the device side: __device__ helpers (templated too), templated
+kernels, static and extern __shared__ memory, barriers, warp shuffles and
+votes, int/uint/float atomics and cuda::atomic_ref, __constant__ symbols,
+printf and assert, cooperative groups (block, tiles), cub::BlockReduce, fp16,
+texture and surface objects, common math intrinsics.
 
 ponytail: brace/regex matching, not a real C++ parser. Template kernels need
-explicit <args> at launch; no
-__constant__ inside __device__ helpers, no forward-declared kernels, one
-extern __shared__ array per kernel. Swap in libclang when these bite.
+explicit <args> at launch; no __constant__ inside __device__ helpers, no
+forward-declared kernels, one extern __shared__ array per kernel, texture
+objects only used directly in kernels, no fp64 (Metal has none). Swap in
+libclang when these bite.
 """
 import json
 import os
@@ -21,9 +25,17 @@ import subprocess
 import sys
 import tempfile
 
-BUILTIN_NAMES = ("threadIdx", "blockIdx", "blockDim", "gridDim")
-BUILTIN_ATTRS = ("thread_position_in_threadgroup", "threadgroup_position_in_grid",
-                 "threads_per_threadgroup", "threadgroups_per_grid")
+# Kernel-only values that helpers receive as extra trailing args when they use them.
+# __silly_status is the printf/assert buffer the runtime binds at index 30.
+BUILTIN_NAMES = ("threadIdx", "blockIdx", "blockDim", "gridDim", "__silly_status")
+BUILTIN_PARAMS = ("uint3 threadIdx", "uint3 blockIdx", "uint3 blockDim", "uint3 gridDim",
+                  "device atomic_uint* __silly_status")
+BUILTIN_ARGS = ("uint3 threadIdx [[thread_position_in_threadgroup]]", "uint3 blockIdx [[threadgroup_position_in_grid]]",
+                "uint3 blockDim [[threads_per_threadgroup]]", "uint3 gridDim [[threadgroups_per_grid]]",
+                "device atomic_uint* __silly_status [[buffer(30)]]")
+LIBRARY_BUILTIN_USERS = {"this_thread_block"}  # silly_device.metal functions taking the builtins
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "silly_device.metal")) as _f:
+    DEVICE_LIBRARY = _f.read()
 
 
 def _atomics():
@@ -96,11 +108,11 @@ PRELUDE = "\n".join([
     "template <typename T, typename U> inline constant T* __silly_cast(constant U* p) { return (constant T*)p; }",
     "template <typename T, typename U> inline thread T* __silly_cast(thread U* p) { return (thread T*)p; }",
     _atomics(),
-    "",
+    DEVICE_LIBRARY,
 ])
 
 QUALS = r"(?:__host__|__device__|__forceinline__|__noinline__|inline|static)"
-DEVFN = re.compile(rf"((?:\b{QUALS}\s+)+)([\w\s*&:]*?)\b(\w+)\s*\(")
+DEVFN = re.compile(rf"(?:template\s*<([^<>]*)>\s*)?((?:\b{QUALS}\s+)+)([\w\s*&:<>,]*?)\b(\w+)\s*\(")
 LAUNCH_BOUNDS = r"__launch_bounds__\s*\([^)]*\)\s*"
 KERNEL = re.compile(r'(?:template\s*<([^<>]*)>\s*)?(?:(?:static|inline|extern\s+"C")\s+)*__global__\s+'
                     rf'(?:(?:static|inline|{LAUNCH_BOUNDS})\s*)*void\s+(?:{LAUNCH_BOUNDS})?(\w+)\s*\(')
@@ -108,6 +120,10 @@ LAUNCH = re.compile(r"(\w+)\s*(?:<([^<>]*)>)?\s*<<<")
 INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"[^\n]*$', re.M)
 CONSTANT = re.compile(r"__constant__\s+([\w\s]+?)\s+(\w+)\s*((?:\[[^\]]*\])*)\s*(?:=[^;]*)?;")
 EXTERN_SHARED = re.compile(r"extern\s+__shared__\s+(?:__align__\(\d+\)\s*)?([\w\s]+?)\s+(\w+)\s*\[\s*\]\s*;")
+# File-scope namespace directives device code relies on (cg::, cub::, cuda::).
+NS_LINE = re.compile(r"^[ \t]*(?:using\s+namespace\s+|namespace\s+\w+\s*=\s*)(?:cooperative_groups|cub|cuda)\b[^;\n]*;", re.M)
+CUB_ALIAS = re.compile(r"(?:using\s+(\w+)\s*=\s*(?:typename\s+)?cub::BlockReduce\s*<[^;]*>\s*;"
+                       r"|typedef\s+(?:typename\s+)?cub::BlockReduce\s*<[^;]*>\s*(\w+)\s*;)")
 # Host-file macros and file-scope scalar constants that device code may use (TILE, RADIUS, ...).
 DEFINE = re.compile(r"^[ \t]*#define(?:\\\n|\\.|[^\n\\])*", re.M)  # follows `\` line continuations
 FILE_CONST = re.compile(r"^(?:static\s+)?(?:constexpr|const)\s+((?:unsigned\s+)?(?:int|float|uint|size_t|long))\s+(\w+)\s*=\s*([^;]+);", re.M)
@@ -124,13 +140,26 @@ def same_lines(old, new):
     return new + "\n" * max(0, old.count("\n") - new.count("\n"))
 
 
+LITERAL = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'')
+
+
+def code_chars(s, i=0):
+    """(index, char) of s from i, skipping string and char literals."""
+    while i < len(s):
+        if s[i] in "\"'" and (m := LITERAL.match(s, i)):
+            i = m.end()
+            continue
+        yield i, s[i]
+        i += 1
+
+
 def match(s, i, open_, close):
     """s[i] is open_; return the index just past its matching close."""
     depth = 0
-    for j in range(i, len(s)):
-        if s[j] == open_:
+    for j, c in code_chars(s, i):
+        if c == open_:
             depth += 1
-        elif s[j] == close:
+        elif c == close:
             depth -= 1
             if depth == 0:
                 return j + 1
@@ -138,18 +167,16 @@ def match(s, i, open_, close):
 
 
 def split_top(s):
-    """Split on commas not nested in brackets."""
-    parts, depth, cur = [], 0, ""
-    for c in s:
+    """Split on commas not nested in brackets or inside literals."""
+    parts, depth, start = [], 0, 0
+    for j, c in code_chars(s):
         depth += c in "([{"
         depth -= c in ")]}"
         if c == "," and depth == 0:
-            parts.append(cur.strip())
-            cur = ""
-        else:
-            cur += c
-    if cur.strip():
-        parts.append(cur.strip())
+            parts.append(s[start:j].strip())
+            start = j + 1
+    if s[start:].strip():
+        parts.append(s[start:].strip())
     return parts
 
 
@@ -225,7 +252,7 @@ def take_device_fns(src):
     """Strip __device__ helpers from host source; return (host, [fn dicts])."""
     fns, host, i = [], "", 0
     while m := DEVFN.search(src, i):
-        if "__device__" not in m.group(1):
+        if "__device__" not in m.group(2):
             host += src[i:m.end()]
             i = m.end()
             continue
@@ -238,9 +265,10 @@ def take_device_fns(src):
             continue
         bstart = src.index("{", pend)
         bend = match(src, bstart, "{", "}")
-        fns.append(dict(ret=m.group(2).strip(), name=m.group(3), params=split_top(src[m.end():pend - 1]),
-                        body=src[bstart:bend]))
-        keep_on_host = "__host__" in m.group(1)
+        fns.append(dict(tmpl=m.group(1), ret=m.group(3).strip(), name=m.group(4),
+                        params=split_top(src[m.end():pend - 1]), body=src[bstart:bend],
+                        line=src.count("\n", 0, bstart) + 1))
+        keep_on_host = "__host__" in m.group(2)
         host += src[i:bend] if keep_on_host else src[i:m.start()] + same_lines(src[m.start():bend], "")
         i = bend
     return host + src[i:], fns
@@ -260,14 +288,15 @@ def device_fn_msl(fn, needs_builtins):
         else:
             params.append(f"{t} {n}")
     if fn["name"] in needs_builtins:
-        params += [f"uint3 {b}" for b in BUILTIN_NAMES]
+        params += BUILTIN_PARAMS
+    tparams = ([fn["tmpl"]] if (fn.get("tmpl") or "").strip() else []) + tparams
     head = f"template <{', '.join(tparams)}> " if tparams else ""
     return f"{head}{fn['ret']} {fn['name']}({', '.join(params)}) {device_code(fn['body'], needs_builtins)}\n"
 
 
 def builtin_users(fns):
     """Helpers that read threadIdx & co., directly or through another helper."""
-    need = {f["name"] for f in fns if any(uses(f["body"], b) for b in BUILTIN_NAMES)}
+    need = {f["name"] for f in fns if any(uses(f["body"], b) for b in BUILTIN_NAMES)} | LIBRARY_BUILTIN_USERS
     changed = True
     while changed:
         changed = False
@@ -278,9 +307,94 @@ def builtin_users(fns):
     return need
 
 
+# name -> (Metal texture type, number of coordinate args); surfaces add the value first.
+TEX_FNS = {"tex1Dfetch": ("texture_buffer", 1), "tex1D": ("texture1d", 1), "tex1DLayered": ("texture1d_array", 2),
+           "tex2D": ("texture2d", 2), "tex2DLod": ("texture2d", 3), "tex2DLayered": ("texture2d_array", 3),
+           "tex3D": ("texture3d", 3), "texCubemap": ("texturecube", 3), "texCubemapLayered": ("texturecube_array", 4)}
+SURF_FNS = {f"surf{d}{op}": (t, n) for d, t, n in (("1D", "texture1d", 1), ("2D", "texture2d", 2), ("3D", "texture3d", 3),
+                                                    ("2DLayered", "texture2d_array", 3)) for op in ("write", "read")}
+TEX_CALL = re.compile(r"\b(" + "|".join(sorted({**TEX_FNS, **SURF_FNS}, key=len, reverse=True)) +
+                      r")\s*(?:<\s*([^<>()]+?)\s*>)?\s*\(")
+
+
+def texel(t):
+    """Metal component type for a CUDA texel type (float4 -> float, uchar2 -> uint)."""
+    base = re.sub(r"\d$", "", " ".join(t.split()))
+    if base in ("float", "half", "double"):
+        return "float"
+    return "uint" if base.startswith(("u", "unsigned")) else "int"
+
+
+def swizzle(t):
+    m = re.search(r"([234])$", t.strip())
+    return "xyzw"[:int(m.group(1)) if m else 1]
+
+
+def value_type(expr, params, body):
+    """Best guess at the C type of a surface write's value expression."""
+    m = re.match(r"\s*(\w+)\s*(\[)?", expr)
+    if m:
+        for t, n in params:
+            if n == m.group(1):
+                return t.replace("*", "").replace("const", "").strip() if m.group(2) else t
+        if d := re.search(rf"\b(\w+)\s+{m.group(1)}\s*[=;\[]", body):
+            return d.group(1)
+    return "float"
+
+
+def rewrite_textures(body, params):
+    """tex2D<T>(t, x, y) & co. -> Metal sampling; returns (body, {param: Metal type})."""
+    kinds, i = {}, 0
+    while m := TEX_CALL.search(body, i):
+        fn, targ = m.group(1), m.group(2)
+        end = match(body, m.end() - 1, "(", ")")
+        args = split_top(body[m.end():end - 1])
+        surf = fn.startswith("surf")
+        write = fn.endswith("write")
+        obj = args[1] if write else args[0]
+        if not re.fullmatch(r"\w+", obj or "") or obj not in [n for _, n in params]:
+            die(f"{fn}: texture/surface objects must be kernel parameters used directly, got '{obj}'")
+        mtype, ncoord = (SURF_FNS if surf else TEX_FNS)[fn]
+        if write:
+            t = targ or value_type(args[0], params, body)
+            call = f"__silly_{fn}({obj}, {args[0]}, {', '.join(args[2:2 + ncoord])})"
+        else:
+            t = targ or die(f"{fn} needs its texel type, e.g. {fn}<float>(...)")
+            coords = args[1:1 + ncoord]
+            if surf:
+                call = f"__silly_{fn}({obj}, {', '.join(coords)}, (int)sizeof({t}))"
+            elif fn == "tex1Dfetch":
+                call = f"__silly_{fn}({obj}, {', '.join(coords)})"
+            else:
+                call = f"__silly_{fn}({obj}, {obj}__s, {obj}__i, {', '.join(coords)})"
+            call = f"(({t})({call}.{swizzle(t)}))"
+        decl = f"{mtype}<{texel(t)}" + (", access::read_write>" if surf else ">")
+        if kinds.setdefault(obj, decl) != decl:
+            die(f"texture/surface '{obj}' is used as both {kinds[obj]} and {decl}")
+        body = body[:m.start()] + call + body[end:]
+        i = m.start() + len(call)
+    return body, kinds
+
+
+def kernel_param(i, t, n, kinds):
+    if t in ("cudaTextureObject_t", "cudaSurfaceObject_t"):
+        if n not in kinds:
+            die(f"texture/surface parameter '{n}' must be read with tex*/surf* calls in the kernel itself")
+        decl = f"{kinds[n]} {n} [[texture({i})]]"
+        if t == "cudaTextureObject_t" and not kinds[n].startswith("texture_buffer"):
+            decl += f", sampler {n}__s [[sampler({i})]], constant __silly_texinfo& {n}__i [[buffer({i})]]"
+        return decl
+    if "*" in t:  # CUDA's 3-component vectors are tightly packed (12 bytes for float3); Metal's aren't
+        return f"device {PACKED3.sub(r'packed_\1', t)} {n} [[buffer({i})]]"
+    return f"constant {t}& {n} [[buffer({i})]]"
+
+
+PACKED3 = re.compile(r"\b((?:u?char|u?short|u?int|half|float)3)\b")
+
+
 def kernel_msl(name, params, body, consts, helpers, tdecls=""):
-    args = [f"device {t} {n} [[buffer({i})]]" if "*" in t else f"constant {t}& {n} [[buffer({i})]]"
-            for i, (t, n) in enumerate(params)]
+    body, kinds = rewrite_textures(body, params)
+    args = [kernel_param(i, t, n, kinds) for i, (t, n) in enumerate(params)]
     prologue = ""
     for j, (t, n, dims) in enumerate(consts):
         idx = len(params) + j
@@ -296,9 +410,69 @@ def kernel_msl(name, params, body, consts, helpers, tdecls=""):
         t, n = ext[0]
         args.append(f"threadgroup {' '.join(t.split())}* {n} [[threadgroup(0)]]")
         body = EXTERN_SHARED.sub("", body)
-    args += [f"uint3 {b} [[{a}]]" for b, a in zip(BUILTIN_NAMES, BUILTIN_ATTRS)]
+    args += BUILTIN_ARGS
+    body = rewrite_cub(body)
     body = "{\n" + tdecls + prologue + device_code(body, builtin_users(helpers))[1:]
     return f"kernel void {name}({', '.join(args)}) {body}\n"
+
+
+def rewrite_cub(body):
+    """cub::BlockReduce needs threadgroup storage and the thread index: hand both
+    to its constructor (a default-constructed one gets kernel-scope storage)."""
+    for m in CUB_ALIAS.finditer(body):
+        a = m.group(1) or m.group(2)
+        body = re.sub(rf"\b{a}\s*\(\s*(\w+)\s*\)", rf"{a}(\1, threadIdx, blockDim)", body)
+        if re.search(rf"\b{a}\s*\(\s*\)", body):
+            decl = m.group(0)
+            body = body.replace(decl, f"{decl} threadgroup typename {a}::TempStorage __silly_{a}_tmp;", 1)
+            body = re.sub(rf"\b{a}\s*\(\s*\)", f"{a}(__silly_{a}_tmp, threadIdx, blockDim)", body)
+    return body
+
+
+def fnv1a(text):
+    h = 0x811c9dc5
+    for b in text.encode():
+        h = ((h ^ b) * 0x01000193) & 0xffffffff
+    return h
+
+
+def c_string(lit):
+    """Value of adjacent C string literals ("a" "b"), or None if not literals."""
+    parts = re.findall(r'"((?:\\.|[^"\\])*)"', lit)
+    if not parts or re.sub(r'"(?:\\.|[^"\\])*"', "", lit).strip():
+        return None
+    import ast
+    return "".join(ast.literal_eval(f'"{p}"') for p in parts)
+
+
+def rewrite_io(body, fmts, where, fn, line):
+    """printf -> a record in the status buffer (printed by the host at the next
+    sync); assert -> the same plus the flag the host turns into cudaErrorAssert."""
+    for word in ("printf", "assert"):
+        pat, i = re.compile(rf"(?<![\w.]){word}\s*\("), 0
+        while m := pat.search(body, i):
+            end = match(body, m.end() - 1, "(", ")")
+            inner = body[m.end():end - 1]
+            at = line + body.count("\n", 0, m.start())
+            if word == "printf":
+                args = split_top(inner)
+                fmt = c_string(args[0]) if args else None
+                if fmt is None:
+                    die(f"{where}:{at}: device printf needs a string literal format")
+                rest = args[1:]
+            else:
+                cond = " ".join(inner.split())
+                fmt = (f"{os.path.basename(where)}:{at}: {fn}: block: [%u,%u,%u], thread: [%u,%u,%u] "
+                       f"Assertion `{cond.replace('%', '%%')}` failed.\n")
+                rest = ["blockIdx.x", "blockIdx.y", "blockIdx.z", "threadIdx.x", "threadIdx.y", "threadIdx.z"]
+            fid = fnv1a(fmt)
+            fmts[fid] = fmt
+            call = f"__silly_printf(__silly_status, {fid}u{''.join(', ' + a for a in rest)})"
+            if word == "assert":
+                call = f"(({inner}) ? (void)0 : __silly_assert(__silly_status, {fid}u{''.join(', ' + a for a in rest)}))"
+            body = body[:m.start()] + call + body[end:]
+            i = m.start() + len(call)
+    return body
 
 
 def inline_kernel_headers(src, path, seen=None):
@@ -360,11 +534,15 @@ def translate(src, path="input.cu"):
     src = inline_kernel_headers(src, path)
     consts = [(" ".join(t.split()), n, d) for t, n, d in CONSTANT.findall(src)]
     src, helpers = take_device_fns(src)
+    fmts = {}  # printf/assert format id -> string
+    for f in helpers:
+        f["body"] = rewrite_io(f["body"], fmts, path, f["name"], f["line"])
     for f in helpers:
         if any(uses(f["body"], n) for _, n, _ in consts):
             die(f"__device__ '{f['name']}': __constant__ inside helpers unsupported, use it in the kernel")
     needs = builtin_users(helpers)
     shared_msl = "".join(m + "\n" for m in DEFINE.findall(src))
+    shared_msl += "".join(m + "\n" for m in NS_LINE.findall(src))
     shared_msl += "".join(f"constant constexpr {t} {n} = {v};\n" for t, n, v in FILE_CONST.findall(src))
     helpers_msl = shared_msl + "".join(device_fn_msl(f, needs) for f in helpers)
 
@@ -384,7 +562,7 @@ def translate(src, path="input.cu"):
         raw_params = split_top(src[m.end():pend - 1])
         bstart = src.index("{", pend)
         bend = match(src, bstart, "{", "}")
-        body = src[bstart:bend]
+        body = rewrite_io(src[bstart:bend], fmts, path, name, src.count("\n", 0, bstart) + 1)
         used = [c for c in consts if uses(body, c[1])]
         if m.group(1) is None:
             variants = [(name, "", {})]
@@ -400,8 +578,22 @@ def translate(src, path="input.cu"):
                 params.append(parse_param(p))
             kernels[inst] = (params, used)
             msl[inst] = PRELUDE + helpers_msl + kernel_msl(inst, params, body, used, helpers, tdecls)
-            # One-line C string (JSON escapes are valid C++ here) so line numbers survive.
-            decls.append(f'static silly_kernel {inst} = {{{json.dumps(msl[inst], ensure_ascii=False)}, "{inst}", SILLY_LIB({inst})}};')
+            # One line (JSON escapes are valid C++ here) so line numbers survive. Param
+            # sizes and symbols let cudaLaunchKernel((void*)k, ...) pack void** args.
+            ps = ", ".join(f"{{sizeof({t}), silly_kind_of<{t}>()}}" for t, _ in params)
+            ss = ", ".join(f"silly_arg::sym({n})" for _, n, _ in used)
+            pre = (f"static const silly_param __silly_p_{inst}[] = {{{ps}}}; " if params else "") + \
+                  (f"static const silly_arg __silly_s_{inst}[] = {{{ss}}}; " if used else "")
+            # The kernel's name stays a host function (so it overloads like CUDA's and
+            # (void*)name works); the registry maps it to the Metal kernel.
+            types = ", ".join(t for t, _ in params)
+            decls.append(f'{pre}static silly_kernel __silly_k_{inst} = {{{json.dumps(msl[inst], ensure_ascii=False)}, '
+                         f'"{inst}", SILLY_LIB({inst}), __silly_fmts, __silly_nfmts, '
+                         f'{f"__silly_p_{inst}" if params else "nullptr"}, {len(params)}, '
+                         f'{f"__silly_s_{inst}" if used else "nullptr"}, {len(used)}}}; '
+                         f'static void {inst}({types}) {{}} '
+                         f'static const bool __silly_r_{inst} = silly_register(&__silly_k_{inst}, '
+                         f'(const void*)(void (*)({types}))&{inst});')
         host += src[i:m.start()] + same_lines(src[m.start():bend], " ".join(decls))
         i = bend
     host += src[i:]
@@ -426,10 +618,15 @@ def translate(src, path="input.cu"):
         packed += [f"silly_arg::sym({n})" for _, n, _ in used]
         smem = f"(size_t)({cfg[2]})" if len(cfg) > 2 else "0"
         stream = f"(cudaStream_t)({cfg[3]})" if len(cfg) > 3 else "0"
-        call = f"silly_launch({name}, dim3({cfg[0]}), dim3({cfg[1]}), {smem}, {stream}, {{{', '.join(packed)}}})"
+        call = f"silly_launch(__silly_k_{name}, dim3({cfg[0]}), dim3({cfg[1]}), {smem}, {stream}, {{{', '.join(packed)}}})"
         out += host[i:m.start()] + same_lines(host[m.start():aend], call)
         i = aend
-    header = f'#include "cuda_runtime.h"\n#line 1 {json.dumps(os.path.abspath(path))}\n'
+    table = "".join(f"{{{k}u, {json.dumps(v, ensure_ascii=False)}}}, " for k, v in fmts.items())
+    header = ('#include "cuda_runtime.h"\n'
+              + (f"static const silly_format __silly_fmts[] = {{{table}}};\n" if fmts else
+                 "static const silly_format* const __silly_fmts = nullptr;\n")
+              + f"static const int __silly_nfmts = {len(fmts)};\n"
+              + f"#line 1 {json.dumps(os.path.abspath(path))}\n")
     return header + out + host[i:], msl
 
 
@@ -439,8 +636,14 @@ def build_metallibs(msl, where):
     None without a Metal toolchain (kernels then compile at first launch)."""
     if not msl:
         return {}
-    if subprocess.run(["xcrun", "-f", "metal"], capture_output=True).returncode:
-        print(f"sillycc: warning: no Metal compiler, {where} kernels compile at first launch", file=sys.stderr)
+    metal = os.environ.get("SILLYCC_METAL", "").split() or ["xcrun", "metal"]
+    # `xcrun -f metal` finds a shim even when the toolchain component is missing
+    # (e.g. right after an Xcode update), so probe by compiling nothing.
+    probe = subprocess.run(metal + ["-x", "metal", "-fsyntax-only", "-"], input="", capture_output=True, text=True)
+    if probe.returncode:
+        why = (probe.stderr.strip().splitlines() or ["not found"])[-1]
+        print(f"sillycc: warning: no working Metal compiler ({why}); {os.path.basename(where)} kernels compile at"
+              " first launch. Set SILLYCC_METAL to a metal binary to compile them now.", file=sys.stderr)
         return None
     with tempfile.TemporaryDirectory(prefix="sillycc-") as tmp:
         procs = {}
@@ -448,7 +651,7 @@ def build_metallibs(msl, where):
             base = os.path.join(tmp, name)
             with open(base + ".metal", "w") as f:
                 f.write(src)
-            procs[name] = subprocess.Popen(["xcrun", "metal", base + ".metal", "-o", base + ".metallib"],
+            procs[name] = subprocess.Popen(metal + [base + ".metal", "-o", base + ".metallib"],
                                            stderr=subprocess.PIPE, text=True)
         libs, failed = {}, False
         for name, p in procs.items():

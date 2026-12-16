@@ -1,0 +1,4 @@
+// sillyCUDA: cuda::std::atomic_ref is provided on the device by sillycc (tools/silly_device.metal).
+#pragma once
+#include <atomic>
+namespace cuda { namespace std { using ::std::memory_order; } }

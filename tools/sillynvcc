@@ -111,10 +111,22 @@ def runtime_object(cxx):
     return obj
 
 
+def openmp(o):
+    """Apple clang has no -fopenmp driver flag or bundled runtime: use Homebrew's libomp."""
+    if "-fopenmp" not in o["flags"] and "-lgomp" not in o["link"]:
+        return
+    prefix = next((p for p in ("/opt/homebrew/opt/libomp", "/usr/local/opt/libomp") if os.path.isdir(p)), None)
+    if not prefix:
+        die("OpenMP needs libomp: brew install libomp")
+    o["flags"] = [f for f in o["flags"] if f != "-fopenmp"] + ["-Xpreprocessor", "-fopenmp", "-I", prefix + "/include"]
+    o["link"] = [f for f in o["link"] if f != "-lgomp"] + ["-L", prefix + "/lib", "-lomp"]
+
+
 def main():
     o = parse(sys.argv[1:])
     if not o["inputs"]:
         die("no input files")
+    openmp(o)
     cxx = os.environ.get("CXX", "clang++")
     base = ["-std=c++17", "-I", INCLUDE, "-D__CUDACC__", "-D__NVCC__"]
     if any(f.startswith("-std=") for f in o["flags"]):

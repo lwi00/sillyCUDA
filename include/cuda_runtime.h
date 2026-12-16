@@ -1,9 +1,12 @@
 // sillyCUDA: the subset of the CUDA runtime API we implement on Metal.
 #pragma once
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <initializer_list>
 #include <type_traits>
+#include "vector_types.h"
 
 // Device-side qualifiers mean nothing to the host compiler; sillycc handles them.
 #define __global__
@@ -30,9 +33,13 @@ enum cudaError_t {
     cudaErrorNoDevice = 100,
     cudaErrorInvalidDevice = 101,
     cudaErrorInvalidKernelImage = 200,
+    cudaErrorInvalidDeviceFunction = 98,
     cudaErrorInvalidResourceHandle = 400,
     cudaErrorNotReady = 600,
+    cudaErrorAssert = 710,
     cudaErrorLaunchFailure = 719,
+    cudaErrorCooperativeLaunchTooLarge = 720,
+    cudaErrorNotSupported = 801,
 };
 
 enum cudaMemcpyKind {
@@ -94,7 +101,7 @@ enum cudaDeviceAttr {
     cudaDevAttrMultiProcessorCount = 16, cudaDevAttrIntegrated = 18, cudaDevAttrCanMapHostMemory = 19,
     cudaDevAttrComputeMode = 20, cudaDevAttrConcurrentKernels = 31, cudaDevAttrMaxThreadsPerMultiProcessor = 39,
     cudaDevAttrAsyncEngineCount = 40, cudaDevAttrUnifiedAddressing = 41, cudaDevAttrComputeCapabilityMajor = 75,
-    cudaDevAttrComputeCapabilityMinor = 76, cudaDevAttrGpuOverlap = 15, cudaDevAttrPageableMemoryAccess = 88, cudaDevAttrManagedMemory = 83, cudaDevAttrConcurrentManagedAccess = 89,
+    cudaDevAttrComputeCapabilityMinor = 76, cudaDevAttrGpuOverlap = 15, cudaDevAttrPageableMemoryAccess = 88, cudaDevAttrManagedMemory = 83, cudaDevAttrCooperativeLaunch = 95, cudaDevAttrConcurrentManagedAccess = 89,
 };
 cudaError_t cudaDeviceGetAttribute(int* value, cudaDeviceAttr attr, int device);
 const char* cudaGetErrorName(cudaError_t err);
@@ -142,6 +149,26 @@ inline cudaError_t cudaGetDeviceFlags(unsigned* f) { *f = cudaDeviceMapHost; ret
 inline cudaError_t cudaStreamAttachMemAsync(cudaStream_t, void*, size_t = 0, unsigned = cudaMemAttachSingle) { return cudaSuccess; }
 inline cudaError_t cudaMemPrefetchAsync(const void*, size_t, int, cudaStream_t = 0) { return cudaSuccess; }
 
+// L2 persistence controls: accepted, no effect (persistingL2CacheMaxSize is 0).
+enum cudaAccessProperty { cudaAccessPropertyNormal, cudaAccessPropertyStreaming, cudaAccessPropertyPersisting };
+struct cudaAccessPolicyWindow {
+    void* base_ptr;
+    size_t num_bytes;
+    float hitRatio;
+    cudaAccessProperty hitProp, missProp;
+};
+union cudaStreamAttrValue {
+    cudaAccessPolicyWindow accessPolicyWindow;
+    int syncPolicy;
+};
+enum cudaStreamAttrID { cudaStreamAttributeAccessPolicyWindow = 1, cudaStreamAttributeSynchronizationPolicy = 3 };
+inline cudaError_t cudaStreamSetAttribute(cudaStream_t, cudaStreamAttrID, const cudaStreamAttrValue*) { return cudaSuccess; }
+enum cudaLimit { cudaLimitStackSize, cudaLimitPrintfFifoSize, cudaLimitMallocHeapSize,
+                 cudaLimitPersistingL2CacheSize = 6 };
+inline cudaError_t cudaDeviceSetLimit(cudaLimit, size_t) { return cudaSuccess; }
+inline cudaError_t cudaDeviceGetLimit(size_t* v, cudaLimit l) { *v = l == cudaLimitPrintfFifoSize ? 4u << 20 : 0; return cudaSuccess; }
+inline cudaError_t cudaCtxResetPersistingL2Cache() { return cudaSuccess; }
+
 inline cudaError_t cudaProfilerStart() { return cudaSuccess; }
 inline cudaError_t cudaProfilerStop() { return cudaSuccess; }
 
@@ -178,24 +205,179 @@ cudaError_t cudaEventQuery(cudaEvent_t e);
 cudaError_t cudaEventElapsedTime(float* ms, cudaEvent_t start, cudaEvent_t end);
 cudaError_t cudaEventDestroy(cudaEvent_t e);
 
+// ---- 2D copies and pitched memory ----
+cudaError_t cudaMallocPitch(void** ptr, size_t* pitch, size_t widthBytes, size_t height);
+template <class T> cudaError_t cudaMallocPitch(T** p, size_t* pitch, size_t w, size_t h) {
+    return cudaMallocPitch((void**)p, pitch, w, h);
+}
+cudaError_t cudaMemcpy2D(void* dst, size_t dpitch, const void* src, size_t spitch, size_t widthBytes, size_t height,
+                         cudaMemcpyKind kind);
+cudaError_t cudaMemset2D(void* ptr, size_t pitch, int value, size_t widthBytes, size_t height);
+
+// ---- CUDA arrays, textures and surfaces (Metal textures underneath) ----
+enum cudaChannelFormatKind { cudaChannelFormatKindSigned, cudaChannelFormatKindUnsigned, cudaChannelFormatKindFloat,
+                             cudaChannelFormatKindNone };
+struct cudaChannelFormatDesc { int x, y, z, w; cudaChannelFormatKind f; };
+inline cudaChannelFormatDesc cudaCreateChannelDesc(int x, int y, int z, int w, cudaChannelFormatKind f) {
+    return {x, y, z, w, f};
+}
+template <class T> cudaChannelFormatDesc cudaCreateChannelDesc();
+#define SILLY_CHANNEL(T, n, kind) \
+    template <> inline cudaChannelFormatDesc cudaCreateChannelDesc<T>() { \
+        int b = 8 * (int)sizeof(T) / n; \
+        return {b, n > 1 ? b : 0, n > 2 ? b : 0, n > 3 ? b : 0, kind}; \
+    }
+SILLY_CHANNEL(float, 1, cudaChannelFormatKindFloat) SILLY_CHANNEL(int, 1, cudaChannelFormatKindSigned)
+SILLY_CHANNEL(unsigned, 1, cudaChannelFormatKindUnsigned) SILLY_CHANNEL(char, 1, cudaChannelFormatKindSigned)
+SILLY_CHANNEL(signed char, 1, cudaChannelFormatKindSigned) SILLY_CHANNEL(unsigned char, 1, cudaChannelFormatKindUnsigned)
+SILLY_CHANNEL(short, 1, cudaChannelFormatKindSigned) SILLY_CHANNEL(unsigned short, 1, cudaChannelFormatKindUnsigned)
+#undef SILLY_CHANNEL
+
+typedef struct CUarray_st* cudaArray_t;
+typedef struct CUarray_st cudaArray;
+typedef const struct CUarray_st* cudaArray_const_t;
+#define cudaArrayDefault 0x00
+#define cudaArrayLayered 0x01
+#define cudaArraySurfaceLoadStore 0x02
+#define cudaArrayCubemap 0x04
+#define cudaArrayTextureGather 0x08
+struct cudaExtent { size_t width, height, depth; };
+struct cudaPos { size_t x, y, z; };
+struct cudaPitchedPtr { void* ptr; size_t pitch, xsize, ysize; };
+inline cudaExtent make_cudaExtent(size_t w, size_t h, size_t d) { return {w, h, d}; }
+inline cudaPos make_cudaPos(size_t x, size_t y, size_t z) { return {x, y, z}; }
+inline cudaPitchedPtr make_cudaPitchedPtr(void* p, size_t pitch, size_t xs, size_t ys) { return {p, pitch, xs, ys}; }
+struct cudaMemcpy3DParms {
+    cudaArray_t srcArray;
+    cudaPos srcPos;
+    cudaPitchedPtr srcPtr;
+    cudaArray_t dstArray;
+    cudaPos dstPos;
+    cudaPitchedPtr dstPtr;
+    cudaExtent extent;
+    cudaMemcpyKind kind;
+};
+cudaError_t cudaMallocArray(cudaArray_t* a, const cudaChannelFormatDesc* desc, size_t width, size_t height = 0,
+                            unsigned flags = 0);
+cudaError_t cudaMalloc3DArray(cudaArray_t* a, const cudaChannelFormatDesc* desc, cudaExtent extent, unsigned flags = 0);
+cudaError_t cudaFreeArray(cudaArray_t a);
+cudaError_t cudaMemcpyToArray(cudaArray_t dst, size_t wOffsetBytes, size_t hOffset, const void* src, size_t count,
+                              cudaMemcpyKind kind);
+cudaError_t cudaMemcpyFromArray(void* dst, cudaArray_const_t src, size_t wOffsetBytes, size_t hOffset, size_t count,
+                                cudaMemcpyKind kind);
+cudaError_t cudaMemcpy2DToArray(cudaArray_t dst, size_t wOffsetBytes, size_t hOffset, const void* src, size_t spitch,
+                                size_t widthBytes, size_t height, cudaMemcpyKind kind);
+cudaError_t cudaMemcpy2DFromArray(void* dst, size_t dpitch, cudaArray_const_t src, size_t wOffsetBytes, size_t hOffset,
+                                  size_t widthBytes, size_t height, cudaMemcpyKind kind);
+cudaError_t cudaMemcpy3D(const cudaMemcpy3DParms* p);
+
+enum cudaResourceType { cudaResourceTypeArray, cudaResourceTypeMipmappedArray, cudaResourceTypeLinear,
+                        cudaResourceTypePitch2D };
+struct cudaResourceDesc {
+    cudaResourceType resType;
+    union {
+        struct { cudaArray_t array; } array;
+        struct { void* mipmap; } mipmap;
+        struct { void* devPtr; cudaChannelFormatDesc desc; size_t sizeInBytes; } linear;
+        struct { void* devPtr; cudaChannelFormatDesc desc; size_t width, height, pitchInBytes; } pitch2D;
+    } res;
+};
+enum cudaTextureAddressMode { cudaAddressModeWrap, cudaAddressModeClamp, cudaAddressModeMirror, cudaAddressModeBorder };
+enum cudaTextureFilterMode { cudaFilterModePoint, cudaFilterModeLinear };
+enum cudaTextureReadMode { cudaReadModeElementType, cudaReadModeNormalizedFloat };
+enum cudaSurfaceBoundaryMode { cudaBoundaryModeZero, cudaBoundaryModeClamp, cudaBoundaryModeTrap };
+struct cudaTextureDesc {
+    cudaTextureAddressMode addressMode[3];
+    cudaTextureFilterMode filterMode;
+    cudaTextureReadMode readMode;
+    int sRGB;
+    float borderColor[4];
+    int normalizedCoords;
+    unsigned maxAnisotropy;
+    cudaTextureFilterMode mipmapFilterMode;
+    float mipmapLevelBias, minMipmapLevelClamp, maxMipmapLevelClamp;
+    int disableTrilinearOptimization, seamlessCubemap;
+};
+// Distinct handle types, so a launch can tell them from plain integers.
+typedef struct CUtexObject_st* cudaTextureObject_t;
+typedef struct CUsurfObject_st* cudaSurfaceObject_t;
+cudaError_t cudaCreateTextureObject(cudaTextureObject_t* t, const cudaResourceDesc* res, const cudaTextureDesc* tex,
+                                    const void* viewDesc);
+cudaError_t cudaDestroyTextureObject(cudaTextureObject_t t);
+cudaError_t cudaCreateSurfaceObject(cudaSurfaceObject_t* s, const cudaResourceDesc* res);
+cudaError_t cudaDestroySurfaceObject(cudaSurfaceObject_t s);
+
 // ---- internals used by code generated by tools/sillycc.py ----
+enum silly_kind : unsigned char { silly_value, silly_pointer, silly_texture, silly_surface };
+template <class T> constexpr silly_kind silly_kind_of() {
+    return std::is_same<T, cudaTextureObject_t>::value ? silly_texture
+           : std::is_same<T, cudaSurfaceObject_t>::value ? silly_surface
+           : std::is_pointer<T>::value ? silly_pointer : silly_value;
+}
+struct silly_arg {
+    const void* p;
+    size_t size;
+    silly_kind kind;
+    // T is the kernel's declared param type, so args convert like a real CUDA launch.
+    template <class T> static silly_arg of(const T& v) { return {&v, sizeof(T), silly_kind_of<T>()}; }
+    // A __constant__ symbol, passed by value.
+    template <class T> static silly_arg sym(const T& v) { return {&v, sizeof(T), silly_value}; }
+};
+struct silly_param { size_t size; silly_kind kind; };
+struct silly_format { unsigned id; const char* text; };  // device printf/assert formats
+
 struct silly_kernel {
     const char* msl;   // Metal Shading Language source
     const char* name;  // kernel function name
     const unsigned char* lib = nullptr;  // precompiled .metallib (optional, preferred)
     size_t lib_size = 0;
+    const silly_format* fmts = nullptr;
+    int nfmts = 0;
+    const silly_param* params = nullptr;  // for cudaLaunchKernel's void** args
+    int nparams = 0;
+    const silly_arg* syms = nullptr;  // __constant__ symbols appended after the params
+    int nsyms = 0;
     void* pso = nullptr;  // cached MTLComputePipelineState
 };
 
-struct silly_arg {
-    const void* p;
-    size_t size;
-    bool is_ptr;
-    // T is the kernel's declared param type, so args convert like a real CUDA launch.
-    template <class T> static silly_arg of(const T& v) { return {&v, sizeof(T), std::is_pointer<T>::value}; }
-    // A __constant__ symbol, passed by value.
-    template <class T> static silly_arg sym(const T& v) { return {&v, sizeof(T), false}; }
-};
+cudaError_t silly_launch(silly_kernel& k, dim3 grid, dim3 block, size_t shared_bytes, cudaStream_t stream,
+                         const silly_arg* args, size_t nargs);
+inline void silly_launch(silly_kernel& k, dim3 grid, dim3 block, size_t shared_bytes, cudaStream_t stream,
+                         std::initializer_list<silly_arg> args) {
+    silly_launch(k, grid, block, shared_bytes, stream, args.begin(), args.size());
+}
 
-void silly_launch(silly_kernel& k, dim3 grid, dim3 block, size_t shared_bytes, cudaStream_t stream,
-                  std::initializer_list<silly_arg> args);
+// Each kernel's host stub registers here so (void*)kernel finds its Metal kernel.
+bool silly_register(silly_kernel* k, const void* host_fn);
+
+// Launch through a function pointer: `func` is the kernel's name, cast to void*.
+cudaError_t cudaLaunchKernel(const void* func, dim3 grid, dim3 block, void** args, size_t shared = 0,
+                             cudaStream_t s = 0);
+template <class T> cudaError_t cudaLaunchKernel(T* func, dim3 g, dim3 b, void** a, size_t sh = 0, cudaStream_t s = 0) {
+    return cudaLaunchKernel((const void*)func, g, b, a, sh, s);
+}
+// Metal can't promise all blocks run at once, so grid-wide sync is unavailable
+// (cudaDevAttrCooperativeLaunch is 0).
+inline cudaError_t cudaLaunchCooperativeKernel(const void*, dim3, dim3, void**, size_t = 0, cudaStream_t = 0) {
+    return cudaErrorNotSupported;
+}
+struct cudaFuncAttributes {
+    size_t sharedSizeBytes, constSizeBytes, localSizeBytes;
+    int maxThreadsPerBlock, numRegs, ptxVersion, binaryVersion, cacheModeCA, maxDynamicSharedSizeBytes;
+};
+cudaError_t cudaFuncGetAttributes(cudaFuncAttributes* attr, const void* func);
+template <class T> cudaError_t cudaFuncGetAttributes(cudaFuncAttributes* a, T* f) { return cudaFuncGetAttributes(a, (const void*)f); }
+template <class T> cudaError_t cudaOccupancyMaxPotentialBlockSize(int* minGrid, int* block, T* func, size_t = 0, int limit = 0) {
+    cudaFuncAttributes a;
+    cudaError_t e = cudaFuncGetAttributes(&a, (const void*)func);
+    if (e != cudaSuccess) return e;
+    *block = limit && limit < a.maxThreadsPerBlock ? limit : a.maxThreadsPerBlock;
+    int sms = 0;
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0);
+    *minGrid = sms * (2048 / *block > 0 ? 2048 / *block : 1);
+    return cudaSuccess;
+}
+template <class T> cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessor(int* n, T* func, int block, size_t = 0) {
+    *n = block > 0 ? (2048 / block > 0 ? 2048 / block : 1) : 0;  // ponytail: assumes 2048 threads per core
+    return cudaSuccess;
+}

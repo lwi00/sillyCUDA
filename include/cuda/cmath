@@ -6,7 +6,7 @@
 namespace cuda {
 // Rounds a / b up; for non-negative a and positive b, like libcu++.
 template <class T, class U>
-constexpr std::common_type_t<T, U> ceil_div(T a, U b) {
+constexpr ::std::common_type_t<T, U> ceil_div(T a, U b) {
     return a / b + (a % b != 0);
 }
 }  // namespace cuda

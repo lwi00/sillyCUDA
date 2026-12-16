@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""sillynvcc: an nvcc-style driver for sillyCUDA.
+
+    sillynvcc vectorAdd.cu -o vectorAdd        # build
+    sillynvcc vectorAdd.cu -o vectorAdd -run   # build and run
+    sillynvcc -c kernels.cu -o kernels.o       # compile only
+
+.cu files go through sillycc; their kernels are compiled by the Metal compiler
+at build time so device-code errors show up here, like nvcc. GPU-architecture
+flags are accepted and ignored. Other inputs (.cpp, .c, .o, .a) pass through.
+"""
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+TOOLS = os.path.dirname(os.path.realpath(__file__))
+ROOT = os.path.dirname(TOOLS)
+sys.path.insert(0, TOOLS)
+import sillycc  # noqa: E402
+
+INCLUDE = os.path.join(ROOT, "include")
+RUNTIME = os.path.join(ROOT, "src", "runtime.mm")
+FRAMEWORKS = ["-framework", "Metal", "-framework", "Foundation", "-framework", "IOKit"]
+# Flags that only matter to NVIDIA toolchains. Value-taking ones also eat their next arg.
+IGNORED_WITH_VALUE = {"-arch", "--gpu-architecture", "-gencode", "--generate-code", "-code", "--gpu-code",
+                      "-ccbin", "--compiler-bindir", "-Xptxas", "--ptxas-options", "-maxrregcount", "-t", "--threads"}
+IGNORED_PREFIXES = ("-arch=", "--gpu-architecture=", "-gencode=", "--generate-code=", "-code=", "-ccbin=",
+                    "-maxrregcount=", "-Xptxas=", "--ptxas-options=", "--expt-", "-lineinfo", "--use_fast_math",
+                    "-use_fast_math", "-rdc", "--relocatable-device-code", "-Wno-deprecated-gpu-targets", "-m64",
+                    "-cudart", "--cudart", "-lcudart", "-lcuda", "-G", "--resource-usage", "-t=", "--threads=")
+WITH_VALUE = {"-o", "-I", "-D", "-U", "-L", "-l", "-x", "-Xcompiler", "-Xlinker", "-include", "-std"}
+
+
+def die(msg):
+    sys.exit(f"sillynvcc: {msg}")
+
+
+def run(cmd):
+    if os.environ.get("SILLYNVCC_VERBOSE"):
+        print("+", " ".join(cmd), file=sys.stderr)
+    r = subprocess.run(cmd)
+    if r.returncode:
+        sys.exit(r.returncode)
+
+
+def parse(argv):
+    o = dict(out=None, compile_only=False, run=False, run_args=[], inputs=[], flags=[], link=[], force_cu=False)
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        val = lambda: argv[i + 1] if i + 1 < len(argv) else die(f"{a} needs a value")  # noqa: E731
+        if a in IGNORED_WITH_VALUE:
+            i += 2
+            continue
+        if a.startswith(IGNORED_PREFIXES):
+            i += 1
+            continue
+        if a in ("-c", "--compile"):
+            o["compile_only"] = True
+        elif a in ("-run", "--run"):
+            o["run"] = True
+        elif a in ("-run-args", "--run-args"):
+            o["run_args"] += val().split(",")
+            i += 1
+        elif a in WITH_VALUE:
+            v = val()
+            i += 1
+            if a == "-o":
+                o["out"] = v
+            elif a == "-x":
+                o["force_cu"] = v == "cu"
+            elif a == "-Xcompiler":
+                o["flags"] += v.split(",")
+            elif a == "-Xlinker":
+                o["link"] += ["-Xlinker", v]
+            elif a in ("-L", "-l"):
+                o["link"] += [a + v]
+            elif a == "-std":
+                o["flags"].append(f"-std={v}")
+            else:
+                o["flags"] += [a, v]
+        elif a.startswith("-o") and len(a) > 2:
+            o["out"] = a[2:]
+        elif a.startswith(("-L", "-l", "-framework")):
+            o["link"].append(a)
+        elif a.startswith("-Xcompiler="):
+            o["flags"] += a.split("=", 1)[1].split(",")
+        elif a.startswith("-"):
+            o["flags"].append(a)  # -O2, -g, -DFOO, -Ipath, -std=c++17, -Wall, ...
+        else:
+            o["inputs"].append(a)
+        i += 1
+    return o
+
+
+def runtime_object(cxx):
+    """Compile the runtime once per runtime/header version; reuse the cached object."""
+    h = hashlib.sha1()
+    for p in (RUNTIME, os.path.join(INCLUDE, "cuda_runtime.h")):
+        with open(p, "rb") as f:
+            h.update(f.read())
+    cache = os.path.join(os.path.expanduser("~/Library/Caches/sillycuda"))
+    obj = os.path.join(cache, f"runtime-{h.hexdigest()[:16]}.o")
+    if not os.path.exists(obj):
+        os.makedirs(cache, exist_ok=True)
+        tmp = obj + f".{os.getpid()}.tmp"
+        run([cxx, "-x", "objective-c++", "-std=c++17", "-O2", "-fobjc-arc", "-I", INCLUDE, "-c", RUNTIME, "-o", tmp])
+        os.replace(tmp, obj)  # atomic: concurrent builds never see a half-written object
+    return obj
+
+
+def check_device_code(msl, cu, tmp):
+    """Compile each kernel's MSL now, so device errors are build errors."""
+    metal = shutil.which("xcrun") and subprocess.run(["xcrun", "-f", "metal"], capture_output=True).returncode == 0
+    if not metal:
+        print("sillynvcc: warning: Metal compiler not found, device code is checked at first launch", file=sys.stderr)
+        return
+    procs = []
+    for name, src in msl.items():
+        path = os.path.join(tmp, f"{name}.metal")
+        with open(path, "w") as f:
+            f.write(src)
+        procs.append((name, subprocess.Popen(["xcrun", "metal", "-c", path, "-o", os.devnull],
+                                             stderr=subprocess.PIPE, text=True)))
+    failed = False
+    for name, p in procs:
+        _, err = p.communicate()
+        if p.returncode:
+            failed = True
+            print(f"{cu}: error: kernel '{name}' failed to compile for Metal:\n{err}", file=sys.stderr)
+    if failed:
+        sys.exit(1)
+
+
+def main():
+    o = parse(sys.argv[1:])
+    if not o["inputs"]:
+        die("no input files")
+    cxx = os.environ.get("CXX", "clang++")
+    base = ["-std=c++17", "-I", INCLUDE, "-D__CUDACC__", "-D__NVCC__"]
+    if any(f.startswith("-std=") for f in o["flags"]):
+        base = base[1:]
+
+    with tempfile.TemporaryDirectory(prefix="sillynvcc-") as tmp:
+        objects = []
+        for n, src in enumerate(o["inputs"]):
+            ext = os.path.splitext(src)[1]
+            if ext in (".o", ".a", ".dylib"):
+                objects.append(src)
+                continue
+            if ext == ".cu" or o["force_cu"]:
+                with open(src) as f:
+                    host, msl = sillycc.translate(f.read(), src)
+                check_device_code(msl, src, tmp)
+                cpp = os.path.join(tmp, f"{n}_{os.path.basename(src)}.cpp")
+                with open(cpp, "w") as f:
+                    f.write(host)
+                lang, path = ["-x", "c++"], cpp
+            else:
+                lang, path = [], src
+            if o["compile_only"]:
+                if len(o["inputs"]) > 1 and o["out"]:
+                    die("-c with -o takes a single input")
+                obj = o["out"] or os.path.splitext(os.path.basename(src))[0] + ".o"
+            else:
+                obj = os.path.join(tmp, f"{n}.o")
+            run([cxx, *base, *o["flags"], *lang, "-c", path, "-o", obj])
+            objects.append(obj)
+        if o["compile_only"]:
+            return
+
+        out = o["out"] or "a.out"
+        run([cxx, *objects, runtime_object(cxx), *FRAMEWORKS, *o["link"], "-o", out])
+
+    if o["run"]:
+        exe = out if os.path.dirname(out) else os.path.join(".", out)
+        sys.exit(subprocess.run([exe, *o["run_args"]]).returncode)
+
+
+if __name__ == "__main__":
+    main()

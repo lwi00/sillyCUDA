@@ -66,6 +66,16 @@ cmake ..
 make
 ```
 
+Run the test suite with `ctest --test-dir build --output-on-failure`.
+
+### Compiling your own `.cu` files
+
+`tools/sillynvcc` works like `nvcc`: it translates kernels to Metal, checks them with the Metal compiler at build time, and links the runtime. GPU-architecture flags (`-arch`, `-gencode`, ...) are accepted and ignored.
+
+```bash
+tools/sillynvcc vectorAdd.cu -o vectorAdd -run
+```
+
 ## 🤝 Contributing
 This is an open journey! Whether you are a student learning compilers, a graphics engineer, contributions are welcome.
 

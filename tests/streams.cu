@@ -4,6 +4,8 @@
 #include <cuda_runtime.h>
 #include <cstdio>
 #include <vector>
+#include <atomic>
+#include <thread>
 
 #define CHECK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { printf("FAIL %s: %s\n", #x, cudaGetErrorString(e_)); return 1; } } while (0)
 
@@ -45,7 +47,9 @@ int main() {
     std::vector<int> ha(n, 5), hb(n);
     float* busy;
     CHECK(cudaMalloc(&busy, 256 * sizeof(float)));
-    spin<<<1, 256, 0, s1>>>(busy, 2000000);  // s1 is busy for a while
+    spin<<<1, 256, 0, s1>>>(busy, 2000000);
+    static std::atomic<bool> release{false};  // holds s1 until the host has queued s2's work: no timing race
+    CHECK(cudaLaunchHostFunc(s1, [](void*) { while (!release) std::this_thread::yield(); }, nullptr));
     CHECK(cudaMemcpyAsync(a, ha.data(), n * sizeof(int), cudaMemcpyHostToDevice, s1));
     for (int k = 0; k < 100; k++) addOne<<<blocks, 256, 0, s1>>>(a, n);  // a = 105
     cudaEvent_t aReady, start, stop;
@@ -62,6 +66,7 @@ int main() {
     CHECK(cudaMemcpyAsync(hb.data(), b, n * sizeof(int), cudaMemcpyDeviceToHost, s2));
     CHECK(cudaEventRecord(stop, s2));
     if (cudaStreamQuery(s1) != cudaErrorNotReady) { printf("FAIL: s1 should still be busy\n"); return 1; }
+    release = true;
     CHECK(cudaStreamSynchronize(s2));
     for (int i = 0; i < n; i++) if (hb[i] != 112) { printf("FAIL cross-stream: %d at %d\n", hb[i], i); return 1; }
     float ms = -1;

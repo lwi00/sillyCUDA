@@ -99,6 +99,17 @@ Run the test suite with `ctest --test-dir build --output-on-failure`.
 tools/sillynvcc vectorAdd.cu -o vectorAdd -run
 ```
 
+### Benchmarks
+
+`bench/bench.cu` measures launch overhead, allocation, copies, memory bandwidth, reduction and SGEMM, and checks every result. `bench/mlx_baseline.py` runs the same operations natively in MLX for comparison.
+
+```bash
+tools/sillynvcc -O2 bench/bench.cu -lcublas -o build/sillybench && build/sillybench
+python3 bench/mlx_baseline.py
+```
+
+On an M4 Mac mini: ~94 GB/s copy and reduction bandwidth (MLX: ~80), 0.5 µs per queued launch, ~97 µs launch+sync round trip (MLX tiny op: ~178 µs), 555 GFLOP/s for a CUDA shared-memory tiled SGEMM, against 3 TFLOP/s for MLX's tuned matmul. `cublasSgemm` runs on the CPU through Accelerate (~1.6 TFLOP/s).
+
 ## 🤝 Contributing
 This is an open journey! Whether you are a student learning compilers, a graphics engineer, contributions are welcome.
 

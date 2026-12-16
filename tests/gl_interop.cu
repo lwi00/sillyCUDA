@@ -1,5 +1,6 @@
 // CUDA/OpenGL interop on an offscreen CGL context: a buffer read and written
 // by a kernel, a texture written through a surface, and a texture read back.
+#define GL_SILENCE_DEPRECATION  // OpenGL is deprecated on macOS but still works
 #include <cstdio>
 #include <OpenGL/OpenGL.h>
 #include "cuda_gl_interop.h"

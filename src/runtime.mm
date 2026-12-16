@@ -9,6 +9,7 @@
 // low. Stream 0 is CUDA's legacy default stream: it waits for every blocking
 // stream and they wait for it, through MTLSharedEvents.
 #import <Metal/Metal.h>
+#include <malloc/malloc.h>
 #import <IOKit/IOKitLib.h>
 #include "cuda_runtime.h"
 #include <mach/mach.h>
@@ -331,7 +332,9 @@ static void globalBarrier() {
     }
 }
 
-static id<MTLBuffer> wrapHost(const void* ptr, NSUInteger* offset) {
+// Wraps [ptr, ptr + need). macOS splits big anonymous allocations into VM map
+// entries of at most 128 MB, so adjacent entries are merged to cover the range.
+static id<MTLBuffer> wrapHost(const void* ptr, NSUInteger* offset, size_t need) {
     mach_vm_address_t addr = (mach_vm_address_t)ptr;
     mach_vm_size_t size = 0;
     natural_t depth = 0;
@@ -345,12 +348,24 @@ static id<MTLBuffer> wrapHost(const void* ptr, NSUInteger* offset) {
         depth++;
     }
     if (addr > (mach_vm_address_t)ptr) return nil;  // not mapped
+    while (addr + size < (mach_vm_address_t)ptr + need) {
+        mach_vm_address_t next = addr + size;
+        mach_vm_size_t more = 0;
+        natural_t d = 0;
+        vm_region_submap_info_data_64_t ni;
+        mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        if (mach_vm_region_recurse(mach_task_self(), &next, &more, &d, (vm_region_recurse_info_t)&ni, &count) !=
+                KERN_SUCCESS ||
+            next != addr + size || ni.is_submap)
+            return nil;  // hole or submap: not one wrappable range
+        size += more;
+    }
     size = std::min<mach_vm_size_t>(size, dev.maxBufferLength & ~(mach_vm_size_t)(vm_page_size - 1));
     uintptr_t start = (uintptr_t)addr, p = (uintptr_t)ptr;
-    if (p >= start + size) return nil;
+    if (p + need > start + size) return nil;
 
     auto it = hostWraps.find(start);
-    if (it != hostWraps.end() && it->second.size == size && it->second.object == info.object_id) {
+    if (it != hostWraps.end() && it->second.size >= p + need - start && it->second.object == info.object_id) {
         *offset = p - start;
         return it->second.buf;
     }
@@ -373,9 +388,10 @@ static id<MTLBuffer> wrapHost(const void* ptr, NSUInteger* offset) {
     return b;
 }
 
-static id<MTLBuffer> resolve(const void* ptr, NSUInteger* offset) {
-    id<MTLBuffer> b = findBuffer(ptr, offset);
-    return b ? b : wrapHost(ptr, offset);
+// The buffer holding [ptr, ptr + need), or nil.
+static id<MTLBuffer> resolve(const void* ptr, NSUInteger* offset, size_t need = 1) {
+    if (id<MTLBuffer> b = findBuffer(ptr, offset)) return *offset + need <= b.length ? b : nil;
+    return wrapHost(ptr, offset, need);
 }
 
 // ---- shareable memory ----
@@ -516,8 +532,8 @@ static cudaError_t copy(void* dst, const void* src, size_t n, cudaStream_t st, b
         NSUInteger od = 0, os = 0;
         id<MTLBuffer> bd = nil, bs = nil;
         if ((!sync || n >= kBlitMin) && ((uintptr_t)dst | (uintptr_t)src | n) % 4 == 0) {
-            bd = resolve(dst, &od);
-            bs = resolve(src, &os);
+            bd = resolve(dst, &od, n);
+            bs = resolve(src, &os, n);
         }
         if (bd && bs) {
             begin(s);
@@ -556,7 +572,7 @@ static cudaError_t fill(void* ptr, int value, size_t n, cudaStream_t st, bool sy
             return cudaSuccess;
         }
         NSUInteger off = 0;
-        id<MTLBuffer> b = ((uintptr_t)ptr | n) % 4 == 0 ? resolve(ptr, &off) : nil;
+        id<MTLBuffer> b = ((uintptr_t)ptr | n) % 4 == 0 ? resolve(ptr, &off, n) : nil;
         if (b) {
             begin(s);
             ensureOpen(s);
@@ -1370,7 +1386,8 @@ cudaError_t silly_launch(silly_kernel& k, dim3 grid, dim3 block, size_t shared_b
             }
         } else if (a.kind == silly_pointer) {
             const void* ptr = *(const void* const*)a.p;
-            if (ptr && !(bufs[i] = resolve(ptr, &offs[i]))) {
+            // malloc_size: a whole host allocation, even one spanning several VM entries (0 if not malloc'd)
+            if (ptr && !(bufs[i] = resolve(ptr, &offs[i], std::max<size_t>(1, malloc_size(ptr))))) {
                 fprintf(stderr, "sillyCUDA: kernel '%s' arg %lu is not a valid pointer\n", k.name, (unsigned long)i);
                 return fail(cudaErrorInvalidValue);
             }

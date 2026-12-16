@@ -22,8 +22,8 @@ sys.path.insert(0, TOOLS)
 import sillycc  # noqa: E402
 
 INCLUDE = os.path.join(ROOT, "include")
-RUNTIME = [os.path.join(ROOT, "src", n) for n in ("runtime.mm", "driver.mm", "driver_abi.mm", "gl_interop.mm")]
-FRAMEWORKS = ["-framework", "Metal", "-framework", "Foundation", "-framework", "IOKit", "-framework", "OpenGL"]
+RUNTIME = [os.path.join(ROOT, "src", n) for n in ("runtime.mm", "driver.mm", "driver_abi.mm", "gl_interop.mm", "cublas.mm")]
+FRAMEWORKS = ["-framework", "Metal", "-framework", "Foundation", "-framework", "IOKit", "-framework", "OpenGL", "-framework", "Accelerate"]
 # Linux GL libraries a CUDA build passes, as macOS frameworks.
 GL_LIBS = {"-lGL": ["-framework", "OpenGL"], "-lGLU": ["-framework", "OpenGL"], "-lglut": ["-framework", "GLUT"]}
 # Flags that only matter to NVIDIA toolchains. Value-taking ones also eat their next arg.
@@ -32,7 +32,7 @@ IGNORED_WITH_VALUE = {"-arch", "--gpu-architecture", "-gencode", "--generate-cod
 IGNORED_PREFIXES = ("-arch=", "--gpu-architecture=", "-gencode=", "--generate-code=", "-code=", "-ccbin=",
                     "-maxrregcount=", "-Xptxas=", "--ptxas-options=", "--expt-", "-lineinfo", "--use_fast_math",
                     "-use_fast_math", "-rdc", "--relocatable-device-code", "-Wno-deprecated-gpu-targets", "-m64",
-                    "-cudart", "--cudart", "-lcudart", "-lcuda", "-lnvrtc", "-G", "--resource-usage", "-t=", "--threads=")
+                    "-cudart", "--cudart", "-lcudart", "-lcuda", "-lnvrtc", "-lcublas", "-lcublasLt", "-G", "--resource-usage", "-t=", "--threads=")
 WITH_VALUE = {"-o", "-I", "-D", "-U", "-L", "-l", "-x", "-Xcompiler", "-Xlinker", "-include", "-std"}
 
 
@@ -109,7 +109,7 @@ def runtime_library(cxx):
     entry points, like dlopen shims, link only the parts they use, as with nvcc."""
     tools = os.path.join(ROOT, "tools")
     h = hashlib.sha1(tools.encode())
-    for p in (*RUNTIME, *(os.path.join(INCLUDE, n) for n in ("cuda_runtime.h", "cuda.h", "nvrtc.h", "cuda_gl_interop.h"))):
+    for p in (*RUNTIME, *(os.path.join(INCLUDE, n) for n in ("cuda_runtime.h", "cuda.h", "nvrtc.h", "cuda_gl_interop.h", "cublas_v2.h"))):
         with open(p, "rb") as f:
             h.update(f.read())
     cache = os.path.expanduser("~/Library/Caches/sillycuda")
@@ -132,8 +132,12 @@ def openmp(o):
     if "-fopenmp" not in o["flags"] and "-lgomp" not in o["link"]:
         return
     prefix = next((p for p in ("/opt/homebrew/opt/libomp", "/usr/local/opt/libomp") if os.path.isdir(p)), None)
-    if not prefix:
-        die("OpenMP needs libomp: brew install libomp")
+    if not prefix:  # the spec's serial stub routines: correct, one thread
+        print("sillynvcc: warning: libomp not found (brew install libomp); OpenMP code runs on one thread",
+              file=sys.stderr)
+        o["flags"] = [f for f in o["flags"] if f != "-fopenmp"] + ["-I", os.path.join(INCLUDE, "openmp_serial")]
+        o["link"] = [f for f in o["link"] if f != "-lgomp"]
+        return
     o["flags"] = [f for f in o["flags"] if f != "-fopenmp"] + ["-Xpreprocessor", "-fopenmp", "-I", prefix + "/include"]
     o["link"] = [f for f in o["link"] if f != "-lgomp"] + ["-L", prefix + "/lib", "-lomp"]
 
@@ -170,7 +174,8 @@ def main():
                 cpp = os.path.join(tmp, f"{n}_{os.path.basename(src)}.cpp")
                 with open(cpp, "w") as f:
                     f.write(host)
-                lang, path = ["-x", "c++"], cpp
+                # The translation lives in tmp: "local.h" still resolves next to the .cu, as with nvcc.
+                lang, path = ["-iquote", os.path.dirname(os.path.abspath(src)), "-x", "c++"], cpp
             elif ext == ".c":  # host C, as nvcc compiles it (clang++ would treat it as C++)
                 lang, path = ["-x", "c"], src
             else:

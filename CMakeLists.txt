@@ -3,11 +3,11 @@ project(sillyCUDA LANGUAGES C CXX OBJCXX)
 set(CMAKE_CXX_STANDARD 17)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
-add_library(sillycuda STATIC src/runtime.mm src/driver.mm src/driver_abi.mm src/gl_interop.mm)
+add_library(sillycuda STATIC src/runtime.mm src/driver.mm src/driver_abi.mm src/gl_interop.mm src/cublas.mm)
 target_compile_definitions(sillycuda PRIVATE SILLY_TOOLS_DIR="${PROJECT_SOURCE_DIR}/tools")
 target_include_directories(sillycuda PUBLIC include)
 target_compile_options(sillycuda PRIVATE -fobjc-arc)
-target_link_libraries(sillycuda PUBLIC "-framework Metal" "-framework Foundation" "-framework IOKit" "-framework OpenGL")
+target_link_libraries(sillycuda PUBLIC "-framework Metal" "-framework Foundation" "-framework IOKit" "-framework OpenGL" "-framework Accelerate")
 
 # Drop-in libcuda.dylib for programs that dlopen NVIDIA's driver (cuda_drvapi_dynlink):
 # run them with DYLD_LIBRARY_PATH=<this build dir>. The whole runtime goes in.
@@ -15,7 +15,7 @@ file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/libcuda_empty.c "")
 add_library(cuda_dylib SHARED ${CMAKE_CURRENT_BINARY_DIR}/libcuda_empty.c)
 set_target_properties(cuda_dylib PROPERTIES OUTPUT_NAME cuda LINKER_LANGUAGE CXX)
 target_link_libraries(cuda_dylib PRIVATE "-Wl,-force_load,$<TARGET_FILE:sillycuda>"
-  "-framework Metal" "-framework Foundation" "-framework IOKit" "-framework OpenGL")
+  "-framework Metal" "-framework Foundation" "-framework IOKit" "-framework OpenGL" "-framework Accelerate")
 add_dependencies(cuda_dylib sillycuda)
 
 # sillycuda_add_executable(name file.cu): translate with sillycc, build, link the runtime.
@@ -26,10 +26,13 @@ function(sillycuda_add_executable name cu)
     DEPENDS ${cu} ${PROJECT_SOURCE_DIR}/tools/sillycc.py ${PROJECT_SOURCE_DIR}/tools/silly_device.metal)
   add_executable(${name} ${gen})
   target_link_libraries(${name} sillycuda)
+  # The translation lives in the build dir: "local.h" still resolves next to the .cu.
+  get_filename_component(dir ${cu} DIRECTORY)
+  target_compile_options(${name} PRIVATE -iquote ${dir})
 endfunction()
 
 enable_testing()
-foreach(t vector_add saxpy matmul reduction tiled_matmul histogram softmax conv1d streams host_ptr threads templates textures device_lib gl_interop)
+foreach(t vector_add saxpy matmul reduction tiled_matmul histogram softmax conv1d streams host_ptr threads templates textures device_lib gl_interop cublas local_include)
   sillycuda_add_executable(${t} ${PROJECT_SOURCE_DIR}/tests/${t}.cu)
   add_test(NAME cuda_${t} COMMAND ${t})
 endforeach()

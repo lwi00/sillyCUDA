@@ -584,6 +584,22 @@ def inline_kernel_headers(src, path, seen=None):
     return INCLUDE.sub(splice, src)
 
 
+def local_header_defines(src, path, seen=None):
+    """#defines from quoted headers next to the source that stay #includes (no kernels in
+    them): device code uses their macros too, and Metal compiles without those headers."""
+    seen = seen if seen is not None else set()
+    out = []
+    for name in INCLUDE.findall(src):
+        inc = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(path)), name))
+        if inc in seen or not os.path.isfile(inc):
+            continue
+        seen.add(inc)
+        with open(inc) as f:
+            text = f.read()
+        out += local_header_defines(text, inc, seen) + DEFINE.findall(text)
+    return out
+
+
 def template_params(text):
     """'int BLOCK, typename T = float' -> [(kind, type, name, default)]."""
     out = []
@@ -632,7 +648,7 @@ def translate(src, path="input.cu", info=None):
         if any(uses(f["body"], n) for _, n, _ in consts):
             die(f"__device__ '{f['orig']}': __constant__ inside helpers unsupported, use it in the kernel")
     needs = builtin_users(helpers)
-    shared_msl = "".join(m + "\n" for m in DEFINE.findall(src))
+    shared_msl = "".join(m + "\n" for m in local_header_defines(src, path) + DEFINE.findall(src))
     shared_msl += "".join(m + "\n" for m in NS_LINE.findall(src))
     shared_msl += "".join(f"constant constexpr {t} {n} = {v};\n" for t, n, v in FILE_CONST.findall(src))
     helpers_msl = shared_msl + "".join(device_fn_msl(f, needs) for f in helpers)

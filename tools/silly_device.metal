@@ -331,3 +331,9 @@ inline uint __umul24(uint a, uint b) { return (a & 0xffffffu) * (b & 0xffffffu);
 // CUDA's frexp/modf/sincos take pointers; Metal's take references.
 inline float frexp(float x, thread int* e) { return metal::frexp(x, *e); }
 inline float modf(float x, thread float* i) { return metal::modf(x, *i); }
+
+// Host structs kernels take by value.
+struct cudaExtent { size_t width, height, depth; };
+struct cudaPos { size_t x, y, z; };
+inline cudaExtent make_cudaExtent(size_t w, size_t h, size_t d) { return {w, h, d}; }
+inline cudaPos make_cudaPos(size_t x, size_t y, size_t z) { return {x, y, z}; }

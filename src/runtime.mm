@@ -1269,6 +1269,15 @@ cudaError_t cudaGetDeviceProperties(cudaDeviceProp* p, int device) {
     // (measured: systemWideAtomics sample), so CPU access must wait for a sync.
     p->concurrentManagedAccess = 0;
     p->pageableMemoryAccess = p->deviceOverlap = 1;
+    p->maxTexture1D = 16384;  // Metal texture limits on Apple GPUs
+    p->maxTexture1DLayered[0] = 16384; p->maxTexture1DLayered[1] = 2048;
+    p->maxTexture2D[0] = p->maxTexture2D[1] = 16384;
+    p->maxTexture2DLayered[0] = p->maxTexture2DLayered[1] = 16384; p->maxTexture2DLayered[2] = 2048;
+    p->maxTexture3D[0] = p->maxTexture3D[1] = p->maxTexture3D[2] = 2048;
+    p->textureAlignment = p->surfaceAlignment = 256;
+    p->computePreemptionSupported = 1;
+    uint64_t id = dev.registryID;  // stable per GPU
+    memcpy(p->uuid.bytes, &id, sizeof id);
     return cudaSuccess;
 }
 
@@ -1309,6 +1318,7 @@ cudaError_t cudaDeviceGetAttribute(int* value, cudaDeviceAttr attr, int device) 
         case cudaDevAttrGlobalMemoryBusWidth: *value = p.memoryBusWidth; break;
         case cudaDevAttrL2CacheSize: *value = p.l2CacheSize; break;
         case cudaDevAttrMemoryPoolsSupported: *value = 1; break;
+        case cudaDevAttrKernelExecTimeout: *value = p.kernelExecTimeoutEnabled; break;
         default: return fail(cudaErrorInvalidValue);
     }
     return cudaSuccess;

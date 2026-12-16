@@ -13,6 +13,8 @@
 // Device-side qualifiers mean nothing to the host compiler; sillycc handles them.
 #define __global__
 #define __device__
+#define __align__(n) alignas(n)
+#define __grid_constant__
 #define __host__
 #define __constant__
 #define __shared__  // only in device code the translator leaves on the host (e.g. struct methods), never run there
@@ -121,6 +123,10 @@ struct cudaDeviceProp {
     int integrated, canMapHostMemory, unifiedAddressing, managedMemory, concurrentManagedAccess,
         pageableMemoryAccess, concurrentKernels, deviceOverlap, asyncEngineCount, cooperativeLaunch,
         kernelExecTimeoutEnabled, ECCEnabled, tccDriver, pciBusID, pciDeviceID, pciDomainID;
+    int maxTexture1D, maxTexture1DLayered[2], maxTexture2D[2], maxTexture2DLayered[3], maxTexture3D[3];
+    size_t textureAlignment, surfaceAlignment;
+    int computePreemptionSupported, cooperativeMultiDeviceLaunch;
+    struct { char bytes[16]; } uuid;
 };
 enum cudaDeviceAttr {
     cudaDevAttrMaxThreadsPerBlock = 1, cudaDevAttrMaxBlockDimX = 2, cudaDevAttrMaxBlockDimY = 3,
@@ -132,7 +138,7 @@ enum cudaDeviceAttr {
     cudaDevAttrAsyncEngineCount = 40, cudaDevAttrUnifiedAddressing = 41, cudaDevAttrComputeCapabilityMajor = 75,
     cudaDevAttrComputeCapabilityMinor = 76, cudaDevAttrGpuOverlap = 15, cudaDevAttrPageableMemoryAccess = 88, cudaDevAttrManagedMemory = 83, cudaDevAttrCooperativeLaunch = 95, cudaDevAttrConcurrentManagedAccess = 89,
     cudaDevAttrMemoryClockRate = 36, cudaDevAttrGlobalMemoryBusWidth = 37, cudaDevAttrL2CacheSize = 38,
-    cudaDevAttrMemoryPoolsSupported = 115,
+    cudaDevAttrMemoryPoolsSupported = 115, cudaDevAttrKernelExecTimeout = 17,
 };
 cudaError_t cudaDeviceGetAttribute(int* value, cudaDeviceAttr attr, int device);
 const char* cudaGetErrorName(cudaError_t err);

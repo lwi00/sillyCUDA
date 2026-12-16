@@ -73,7 +73,8 @@ def _atomics():
     return "\n".join(out)
 
 
-MATH = {f"{f}f": f for f in "sqrt rsqrt exp exp2 log log2 log10 pow sin cos tan tanh atan2 floor ceil round trunc fabs fmin fmax fmod".split()}
+MATH = {f"{f}f": f for f in "sqrt rsqrt exp exp2 log log2 log10 pow sin cos tan tanh atan2 floor ceil round trunc fabs fmin fmax fmod "
+            "asin acos atan sinh cosh asinh acosh atanh copysign fdim fma".split()}
 MATH.update({"__expf": "fast::exp", "__logf": "fast::log", "__sinf": "fast::sin", "__cosf": "fast::cos",
              "__powf": "fast::pow"})
 
@@ -89,6 +90,8 @@ PRELUDE = "\n".join([
     "#define __device__",
     "#define __inline__ inline",
     "#define __saturatef(x) saturate(x)",
+    "#define __align__(n) alignas(n)",
+    "#define __grid_constant__",
     "#define NULL nullptr",
     "#define __syncthreads() threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device)",
     "#define __syncwarp(...) simdgroup_barrier(mem_flags::mem_threadgroup)",
@@ -187,10 +190,41 @@ def split_top(s):
     return parts
 
 
+def split_params(s):
+    """Split a declaration's parameter list: like split_top, but commas inside
+    template arguments (Foo<A, B> x) don't split. 'void' alone is no parameters."""
+    parts, depth, start = [], 0, 0
+    for j, c in code_chars(s):
+        depth += c in "([{<"
+        depth -= c in ")]}>"
+        if c == "," and depth == 0:
+            parts.append(s[start:j].strip())
+            start = j + 1
+    if s[start:].strip():
+        parts.append(s[start:].strip())
+    return [] if parts == ["void"] else parts
+
+
+TYPE_WORDS = {"int", "unsigned", "signed", "short", "long", "char", "bool", "float", "double", "half", "void",
+              "size_t", "uint", "ushort", "uchar"}
+_unnamed = itertools.count()
+
+
+def param_default(p):
+    """'int *c = NULL' -> 'NULL'; None without a default."""
+    m = re.search(r"(?<![=!<>])=(?!=)", p)
+    return p[m.end():].strip() if m else None
+
+
 def parse_param(p):
-    m = re.match(r"(.*?)(\w+)$", p.replace("__restrict__", "").strip(), re.S)
-    if not m or not m.group(1).strip():
-        die(f"cannot parse parameter '{p}'")
+    p = re.split(r"(?<![=!<>])=(?!=)", p, 1)[0]  # drop a default value
+    p = p.replace("__restrict__", "").strip()
+    m = re.match(r"(.*?)(\w+)$", p, re.S)
+    if not m or not m.group(1).strip() or m.group(2) in TYPE_WORDS or \
+            (m.group(1).strip().endswith("::") or re.fullmatch(r"(?:const\s+)?\w+", p)):
+        if not p:
+            die(f"cannot parse parameter '{p}'")
+        return " ".join(p.split()), f"__unnamed{next(_unnamed)}"  # unnamed parameter: type only
     return " ".join(m.group(1).split()), m.group(2)  # (type, name)
 
 
@@ -201,6 +235,21 @@ def uses(body, name):
 def call_re(name):
     """A call to `name`, with optional explicit template args (group 1)."""
     return re.compile(rf"\b{name}\s*(<[^;{{}}()]*?>)?\s*\(")
+
+
+def add_const_args(body, helpers):
+    """Calls to helpers that read __constant__ symbols pass them along: Metal
+    binds those to kernel arguments, so helpers get them as parameters."""
+    for f in helpers:
+        if not f.get("consts"):
+            continue
+        pat, i = call_re(f["name"]), 0
+        while m := pat.search(body, i):
+            end = match(body, m.end() - 1, "(", ")")
+            extra = (", " if body[m.end():end - 1].strip() else "") + ", ".join(n for _, n, _ in f["consts"])
+            body = body[:end - 1] + extra + body[end - 1:]
+            i = m.end()
+    return body
 
 
 def add_builtin_args(body, fns):
@@ -280,7 +329,7 @@ def take_device_fns(src):
         bstart = src.index("{", pend)
         bend = match(src, bstart, "{", "}")
         fns.append(dict(tmpl=m.group(1), ret=m.group(3).strip(), name=m.group(4),
-                        params=split_top(src[m.end():pend - 1]), body=src[bstart:bend],
+                        params=split_params(src[m.end():pend - 1]), body=src[bstart:bend],
                         line=src.count("\n", 0, bstart) + 1))
         keep_on_host = "__host__" in m.group(2)
         host += src[i:bend] if keep_on_host else src[i:m.start()] + same_lines(src[m.start():bend], "")
@@ -371,6 +420,8 @@ def device_fn_msl(fn, needs_builtins):
     if len(combos) > 81:
         combos = [tuple("thread" for _ in refs)]
     body, pre = fn["body"], ""
+    for t, n, d in fn.get("consts", []):  # __constant__ symbols, passed down from the kernel
+        params.append(f"constant {t} (&{n}){d}" if d else f"constant {t}& {n}")
     if fn["shared"]:
         names = [n for _, _, n, _ in template_params(fn.get("tmpl"))]
         params.append(f"threadgroup __silly_sh_{fn['name']}{'<' + ', '.join(names) + '>' if names else ''}& __silly_sh")
@@ -737,7 +788,10 @@ def device_types(src, device_text):
                 chosen.add(k)
                 used += "\n" + text
                 changed = True
-    msl = ""
+    # Metal reserves 8/16-wide vector names (uint8, float16...): user types by those
+    # names are renamed in device code (the macro starts after Metal's headers).
+    msl = "".join(f"#define {n} __silly_{n}\n" for k in sorted(chosen) for n in sorted(decls[k][0])
+                  if re.fullmatch(r"(?:u?char|u?short|u?int|u?long|half|float|bool|bfloat)(?:8|16)", n))
     for k in sorted(chosen):
         text = decls[k][1]
         text = re.sub(r"^(\s*typedef\s+)((?:const\s+)?[\w:]+\s*\*)", r"\1device \2", text)
@@ -782,6 +836,22 @@ def inline_kernel_headers(src, path, seen=None):
         return f"#line 1 {json.dumps(full)}\n{text}\n#line {after} {json.dumps(os.path.abspath(path))}"
 
     return ANY_INCLUDE.sub(splice, src)
+
+
+def local_header_text(src, path, seen=None):
+    """Text of quoted headers next to the source that stay #includes: their
+    file-scope types can be used by device code too."""
+    seen = seen if seen is not None else set()
+    out = ""
+    for name in INCLUDE.findall(src):
+        inc = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(path)), name))
+        if inc in seen or not os.path.isfile(inc):
+            continue
+        seen.add(inc)
+        with open(inc) as f:
+            text = resolve_if01(strip_comments(f.read()))
+        out += local_header_text(text, inc, seen) + "\n" + text
+    return out
 
 
 def local_header_defines(src, path, seen=None):
@@ -830,6 +900,44 @@ def instantiate(tparams, args_text, name):
     return prologue, types
 
 
+TEMPLATE_HEAD = re.compile(r"template\s*<([^<>]*(?:<[^<>]*>[^<>]*)*)>")
+
+
+def host_template_args(src, pos, args, depth=0):
+    """Concrete versions of a launch's template args `args` at `pos`. If they name
+    the params of the host function template enclosing the launch, each
+    instantiation of that template found in the source (explicit instantiation,
+    or a call / use with explicit <args>) gives one concrete version."""
+    for t in reversed([t for t in TEMPLATE_HEAD.finditer(src, 0, pos)]):
+        names = [n for _, _, n, _ in template_params(t.group(1))]
+        if not any(re.search(rf"\b{n}\b", args) for n in names):
+            continue
+        p = src.find("(", t.end())
+        if p < 0 or p > pos:
+            continue
+        head = src[t.end():p]
+        b = src.find("{", match(src, p, "(", ")"))
+        if b < 0 or b > pos or match(src, b, "{", "}") < pos:
+            continue  # not the template enclosing the launch
+        owner = re.search(r"(\w+)\s*(?:<[^<>]*>)?\s*::", head) if "::" in head else None
+        fname = owner.group(1) if owner else (re.findall(r"(\w+)\s*$", head) or [""])[0]
+        out = []
+        for u in re.finditer(rf"\b{fname}\s*<([^<>;{{}}]*)>", src):
+            if t.start() <= u.start() < b or depth > 4:
+                continue  # the template's own header (its <T> spelling)
+            # a use inside another host template resolves through that one's instantiations
+            for concrete in host_template_args(src, u.start(), " ".join(u.group(1).split()), depth + 1):
+                vals = split_top(concrete)
+                if len(vals) < len(names):
+                    continue
+                c = args
+                for n, v in zip(names, vals):
+                    c = re.sub(rf"\b{n}\b", v.strip(), c)
+                out.append(" ".join(c.split()))
+        return list(dict.fromkeys(out))
+    return [args]
+
+
 def translate(src, path="input.cu", info=None):
     """Return (host C++ source, {kernel name: MSL source}). `info`, if given, gets
     each kernel's (params, used __constant__ symbols) and the printf formats."""
@@ -847,10 +955,29 @@ def translate(src, path="input.cu", info=None):
         take_helper_shared(f)
     for f in helpers:
         add_shared_args(f["body"], helpers, f"__device__ '{f['orig']}'")
+    for f in helpers:  # __constant__ symbols each helper reads, directly or through helpers it calls
+        f["consts"] = [c for c in consts if uses(f["body"], c[1])]
+    changed = True
+    while changed:
+        changed = False
+        for f in helpers:
+            for g in helpers:
+                if g is not f and call_re(g["name"]).search(f["body"]):
+                    new = [c for c in g["consts"] if c not in f["consts"]]
+                    if new:
+                        f["consts"] = [c for c in consts if c in f["consts"] or c in new]
+                        changed = True
     for f in helpers:
-        if any(uses(f["body"], n) for _, n, _ in consts):
-            die(f"__device__ '{f['orig']}': __constant__ inside helpers unsupported, use it in the kernel")
+        f["body"] = add_const_args(f["body"], helpers)
     needs = builtin_users(helpers)
+    # Template kernels: one Metal kernel per distinct set of args the host launches with.
+    # Launches inside host templates (k<T><<<...>>>) use the template's instantiations.
+    instances = {}  # (name, args text) -> instance name
+    for m in LAUNCH.finditer(src):
+        if m.group(2) is not None:
+            for concrete in host_template_args(src, m.start(), " ".join(m.group(2).split())):
+                key = (m.group(1), concrete)
+                instances.setdefault(key, f"{key[0]}__{sum(k[0] == key[0] for k in instances)}")
     device_text = "\n".join(f"{f['ret']} {' '.join(f['params'])} {f['body']}" for f in helpers)
     for m in KERNEL.finditer(src):
         pend = match(src, m.end() - 1, "(", ")")
@@ -862,33 +989,39 @@ def translate(src, path="input.cu", info=None):
         with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "include", "math_constants.h")) as f:
             shared_msl = "".join(m + "\n" for m in DEFINE.findall(f.read())) + shared_msl
     shared_msl += "".join(m + "\n" for m in NS_LINE.findall(src))
-    shared_msl += "".join(f"constant constexpr {t} {n} = {v};\n" for t, n, v in FILE_CONST.findall(src))
-    shared_msl += device_types(src, device_text)
+    shared_msl += "".join(f"constant constexpr {t} {n} = {v};\n"
+                          for t, n, v in FILE_CONST.findall(local_header_text(src, path) + "\n" + src))
+    device_text += "\n" + "\n".join(args for _, args in instances)  # types only template args name
+    device_text += "\n" + "\n".join(t for t, _, _ in consts)  # __constant__ struct types
+    shared_msl += device_types(local_header_text(src, path) + "\n" + src, device_text)
     helpers_msl = shared_msl + "".join(device_fn_msl(f, needs) for f in helpers)
 
-    # Template kernels: one Metal kernel per distinct set of args the host launches with.
-    instances = {}  # (name, args text) -> instance name
-    for m in LAUNCH.finditer(src):
-        if m.group(2) is not None:
-            key = (m.group(1), " ".join(m.group(2).split()))
-            instances.setdefault(key, f"{key[0]}__{sum(k[0] == key[0] for k in instances)}")
+    ktemplates = {}  # template kernel -> (template param text, raw params, used consts)
+    kdefaults = {}  # kernel or instance -> default argument texts (None: no default)
 
     kernels, msl, host, i = {}, {}, "", 0  # kernels: launch name -> (params, used consts)
     while m := KERNEL.search(src, i):
         name = m.group(2)
         pend = match(src, m.end() - 1, "(", ")")
+        if src[pend:].lstrip().startswith(";"):  # forward declaration: the definition comes later
+            end = src.index(";", pend) + 1
+            host += src[i:m.start()] + same_lines(src[m.start():end], f"/*__silly_proto_{name}*/")
+            i = end
+            continue
         if not src[pend:].lstrip().startswith("{"):
-            die(f"kernel '{name}': forward declarations unsupported")
-        raw_params = split_top(src[m.end():pend - 1])
+            die(f"kernel '{name}': cannot find its body")
+        raw_params = split_params(src[m.end():pend - 1])
         bstart = src.index("{", pend)
         bend = match(src, bstart, "{", "}")
         body = rename_calls(rewrite_io(src[bstart:bend], fmts, path, name, src.count("\n", 0, bstart) + 1), helpers)
+        body = add_const_args(body, helpers)  # helpers reading __constant__ get them passed
         used = [c for c in consts if uses(body, c[1])]
         if m.group(1) is None:
             variants = [(name, "", {})]
         else:
             tparams = template_params(m.group(1))
             variants = [(inst, *instantiate(tparams, args, name)) for (n, args), inst in instances.items() if n == name]
+            ktemplates[name] = (m.group(1), raw_params, used)
         decls = []
         for inst, tdecls, types in variants:
             params = []
@@ -897,7 +1030,10 @@ def translate(src, path="input.cu", info=None):
                     p = re.sub(rf"\b{tn}\b", ta, p)
                 params.append(parse_param(p))
             kernels[inst] = (params, used)
-            msl[inst] = PRELUDE + helpers_msl + kernel_msl(inst, params, body, used, helpers, tdecls)
+            kdefaults[inst] = [param_default(p) for p in raw_params]
+            # Metal's long is 64-bit and it has no long long
+            msl[inst] = re.sub(r"\blong\s+long\b", "long",
+                               PRELUDE + helpers_msl + kernel_msl(inst, params, body, used, helpers, tdecls))
             # One line (JSON escapes are valid C++ here) so line numbers survive. Param
             # sizes and symbols let cudaLaunchKernel((void*)k, ...) pack void** args.
             ps = ", ".join(f"{{sizeof({t}), silly_kind_of<{t}>()}}" for t, _ in params)
@@ -914,6 +1050,14 @@ def translate(src, path="input.cu", info=None):
                          f'static void {inst}({types}) {{}} '
                          f'static const bool __silly_r_{inst} = silly_register(&__silly_k_{inst}, '
                          f'(const void*)(void (*)({types}))&{inst});')
+        if m.group(1) is not None:  # host picks the instance at compile time: __silly_kt_k<args>()
+            decls.append(f"template <{m.group(1)}> silly_kernel& __silly_kt_{name}();")
+            decls += [f"template <> inline silly_kernel& __silly_kt_{name}<{args}>() {{ return __silly_k_{inst}; }}"
+                      for (n, args), inst in instances.items() if n == name]
+        marker = f"/*__silly_proto_{name}*/"
+        if marker in host:  # declared earlier: the handles go there, before any launch
+            host = host.replace(marker, " ".join(decls), 1).replace(marker, "")
+            decls = []
         host += src[i:m.start()] + same_lines(src[m.start():bend], " ".join(decls))
         i = bend
     host += src[i:]
@@ -921,9 +1065,22 @@ def translate(src, path="input.cu", info=None):
     out, i = "", 0
     while m := LAUNCH.search(host, i):
         name = m.group(1)
+        kernel_ref = None
         if m.group(2) is not None:
-            name = instances.get((name, " ".join(m.group(2).split())), name)
-        if name not in kernels:
+            targs = " ".join(m.group(2).split())
+            if (name, targs) in instances:
+                name = instances[(name, targs)]
+            elif name in ktemplates:  # dependent args (inside a host template)
+                ttext, raw, used = ktemplates[name]
+                _, types = instantiate(template_params(ttext), targs, name)
+                ps = []
+                for p in raw:
+                    for tn, ta in types.items():
+                        p = re.sub(rf"\b{tn}\b", ta, p)
+                    ps.append(parse_param(p))
+                kernel_ref, dep = f"__silly_kt_{name}<{targs}>()", (ps, used)
+                kdefaults[kernel_ref] = [param_default(p) for p in raw]
+        if name not in kernels and not kernel_ref:
             die(f"launch of unknown kernel '{m.group(1)}'" + (" (template kernels need explicit <args>)"
                                                             if any(k.startswith(name + "__") for k in kernels) else ""))
         cfg_end = host.index(">>>", m.end())
@@ -931,14 +1088,18 @@ def translate(src, path="input.cu", info=None):
         astart = host.index("(", cfg_end)
         aend = match(host, astart, "(", ")")
         args = split_top(host[astart + 1:aend - 1])
-        params, used = kernels[name]
+        params, used = dep if kernel_ref else kernels[name]
+        defaults = kdefaults.get(kernel_ref or name, [])
+        if len(args) < len(params) and all(d is not None for d in defaults[len(args):]):
+            args += defaults[len(args):]  # default arguments
         if len(args) != len(params):
             die(f"kernel '{name}' takes {len(params)} args, launched with {len(args)}")
         packed = [f"silly_arg::of<{t}>({a})" for (t, _), a in zip(params, args)]
         packed += [f"silly_arg::sym({n})" for _, n, _ in used]
         smem = f"(size_t)({cfg[2]})" if len(cfg) > 2 else "0"
         stream = f"(cudaStream_t)({cfg[3]})" if len(cfg) > 3 else "0"
-        call = f"silly_launch(__silly_k_{name}, dim3({cfg[0]}), dim3({cfg[1]}), {smem}, {stream}, {{{', '.join(packed)}}})"
+        kref = kernel_ref or f"__silly_k_{name}"
+        call = f"silly_launch({kref}, dim3({cfg[0]}), dim3({cfg[1]}), {smem}, {stream}, {{{', '.join(packed)}}})"
         out += host[i:m.start()] + same_lines(host[m.start():aend], call)
         i = aend
     if info is not None:

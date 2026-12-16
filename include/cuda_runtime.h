@@ -7,6 +7,7 @@
 #include <initializer_list>
 #include <type_traits>
 #include "vector_types.h"
+#include "math_functions.h"
 
 // Device-side qualifiers mean nothing to the host compiler; sillycc handles them.
 #define __global__
@@ -33,6 +34,9 @@ enum cudaError_t {
     cudaErrorNoDevice = 100,
     cudaErrorInvalidDevice = 101,
     cudaErrorInvalidKernelImage = 200,
+    cudaErrorInvalidGraphicsContext = 219,
+    cudaErrorAlreadyMapped = 208,
+    cudaErrorNotMapped = 211,
     cudaErrorInvalidDeviceFunction = 98,
     cudaErrorInvalidResourceHandle = 400,
     cudaErrorNotReady = 600,
@@ -261,6 +265,23 @@ cudaError_t cudaMallocArray(cudaArray_t* a, const cudaChannelFormatDesc* desc, s
                             unsigned flags = 0);
 cudaError_t cudaMalloc3DArray(cudaArray_t* a, const cudaChannelFormatDesc* desc, cudaExtent extent, unsigned flags = 0);
 cudaError_t cudaFreeArray(cudaArray_t a);
+
+// Graphics interop (OpenGL only: see cuda_gl_interop.h).
+typedef struct cudaGraphicsResource* cudaGraphicsResource_t;
+enum cudaGraphicsRegisterFlags {
+    cudaGraphicsRegisterFlagsNone = 0,
+    cudaGraphicsRegisterFlagsReadOnly = 1,
+    cudaGraphicsRegisterFlagsWriteDiscard = 2,
+    cudaGraphicsRegisterFlagsSurfaceLoadStore = 4,
+    cudaGraphicsRegisterFlagsTextureGather = 8,
+};
+enum cudaGraphicsMapFlags { cudaGraphicsMapFlagsNone = 0, cudaGraphicsMapFlagsReadOnly = 1, cudaGraphicsMapFlagsWriteDiscard = 2 };
+cudaError_t cudaGraphicsMapResources(int count, cudaGraphicsResource_t* r, cudaStream_t s = 0);
+cudaError_t cudaGraphicsUnmapResources(int count, cudaGraphicsResource_t* r, cudaStream_t s = 0);
+cudaError_t cudaGraphicsResourceGetMappedPointer(void** p, size_t* size, cudaGraphicsResource_t r);
+cudaError_t cudaGraphicsSubResourceGetMappedArray(cudaArray_t* a, cudaGraphicsResource_t r, unsigned index, unsigned level);
+cudaError_t cudaGraphicsResourceSetMapFlags(cudaGraphicsResource_t r, unsigned flags);
+cudaError_t cudaGraphicsUnregisterResource(cudaGraphicsResource_t r);
 cudaError_t cudaMemcpyToArray(cudaArray_t dst, size_t wOffsetBytes, size_t hOffset, const void* src, size_t count,
                               cudaMemcpyKind kind);
 cudaError_t cudaMemcpyFromArray(void* dst, cudaArray_const_t src, size_t wOffsetBytes, size_t hOffset, size_t count,

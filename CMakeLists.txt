@@ -3,11 +3,11 @@ project(sillyCUDA LANGUAGES CXX OBJCXX)
 set(CMAKE_CXX_STANDARD 17)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
-add_library(sillycuda STATIC src/runtime.mm src/driver.mm)
+add_library(sillycuda STATIC src/runtime.mm src/driver.mm src/gl_interop.mm)
 target_compile_definitions(sillycuda PRIVATE SILLY_TOOLS_DIR="${PROJECT_SOURCE_DIR}/tools")
 target_include_directories(sillycuda PUBLIC include)
 target_compile_options(sillycuda PRIVATE -fobjc-arc)
-target_link_libraries(sillycuda PUBLIC "-framework Metal" "-framework Foundation" "-framework IOKit")
+target_link_libraries(sillycuda PUBLIC "-framework Metal" "-framework Foundation" "-framework IOKit" "-framework OpenGL")
 
 # sillycuda_add_executable(name file.cu): translate with sillycc, build, link the runtime.
 function(sillycuda_add_executable name cu)
@@ -20,7 +20,7 @@ function(sillycuda_add_executable name cu)
 endfunction()
 
 enable_testing()
-foreach(t vector_add saxpy matmul reduction tiled_matmul histogram softmax conv1d streams host_ptr threads templates textures device_lib)
+foreach(t vector_add saxpy matmul reduction tiled_matmul histogram softmax conv1d streams host_ptr threads templates textures device_lib gl_interop)
   sillycuda_add_executable(${t} ${PROJECT_SOURCE_DIR}/tests/${t}.cu)
   add_test(NAME cuda_${t} COMMAND ${t})
 endforeach()

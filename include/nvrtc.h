@@ -3,6 +3,10 @@
 #pragma once
 #include <cstddef>
 
+#ifdef __cplusplus
+extern "C" {  // C ABI, like CUDA's, so C code links too
+#endif
+
 enum nvrtcResult {
     NVRTC_SUCCESS = 0,
     NVRTC_ERROR_OUT_OF_MEMORY = 1,
@@ -27,3 +31,7 @@ nvrtcResult nvrtcGetCUBINSize(nvrtcProgram p, size_t* size);
 nvrtcResult nvrtcGetCUBIN(nvrtcProgram p, char* cubin);
 nvrtcResult nvrtcGetProgramLogSize(nvrtcProgram p, size_t* size);
 nvrtcResult nvrtcGetProgramLog(nvrtcProgram p, char* log);
+
+#ifdef __cplusplus
+}
+#endif

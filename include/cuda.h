@@ -4,6 +4,10 @@
 #pragma once
 #include "cuda_runtime.h"
 
+#ifdef __cplusplus
+extern "C" {  // C ABI, like CUDA's, so C code links too
+#endif
+
 #define CUDA_VERSION 12000
 #define __cuda_cuda_h__
 
@@ -252,3 +256,7 @@ CUresult cuMemUnmap(CUdeviceptr p, size_t size);
 CUresult cuMemSetAccess(CUdeviceptr p, size_t size, const CUmemAccessDesc* d, size_t count);
 CUresult cuDeviceCanAccessPeer(int* can, CUdevice a, CUdevice b);
 CUresult cuCtxEnablePeerAccess(CUcontext peer, unsigned flags);
+
+#ifdef __cplusplus
+}
+#endif

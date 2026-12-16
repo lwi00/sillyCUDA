@@ -314,3 +314,16 @@ template <typename V>
 vec<V, 4> __silly_surf2DLayeredread(texture2d_array<V, access::read_write> t, int x, int y, int layer, int size) {
     return t.read(uint2(x / size, y), (uint)layer);
 }
+
+// make_<vector>() constructors, as CUDA's vector_functions.h has them.
+#define __SILLY_MAKE(T)                                                                  \
+    inline T##2 make_##T##2(T x, T y) { return T##2(x, y); }                             \
+    inline T##3 make_##T##3(T x, T y, T z) { return T##3(x, y, z); }                     \
+    inline T##4 make_##T##4(T x, T y, T z, T w) { return T##4(x, y, z, w); }
+__SILLY_MAKE(char) __SILLY_MAKE(uchar) __SILLY_MAKE(short) __SILLY_MAKE(ushort) __SILLY_MAKE(int)
+__SILLY_MAKE(uint) __SILLY_MAKE(float) __SILLY_MAKE(long) __SILLY_MAKE(ulong)
+#undef __SILLY_MAKE
+
+// 24-bit integer multiplies: low 32 bits of the product of the low 24 bits.
+inline int __mul24(int a, int b) { return ((a << 8) >> 8) * ((b << 8) >> 8); }
+inline uint __umul24(uint a, uint b) { return (a & 0xffffffu) * (b & 0xffffffu); }

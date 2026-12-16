@@ -959,6 +959,7 @@ const char* cudaGetErrorName(cudaError_t e) {
         NAME(cudaErrorInvalidConfiguration) NAME(cudaErrorNoDevice) NAME(cudaErrorInvalidDevice)
         NAME(cudaErrorInvalidKernelImage) NAME(cudaErrorInvalidResourceHandle) NAME(cudaErrorNotReady)
         NAME(cudaErrorLaunchFailure) NAME(cudaErrorAssert) NAME(cudaErrorNotSupported)
+        NAME(cudaErrorInvalidGraphicsContext) NAME(cudaErrorAlreadyMapped) NAME(cudaErrorNotMapped)
         NAME(cudaErrorCooperativeLaunchTooLarge) NAME(cudaErrorInvalidDeviceFunction)
 #undef NAME
     }
@@ -980,6 +981,9 @@ const char* cudaGetErrorString(cudaError_t e) {
         case cudaErrorAssert: return "device-side assert triggered";
         case cudaErrorInvalidDeviceFunction: return "invalid device function";
         case cudaErrorNotSupported: return "operation not supported";
+        case cudaErrorInvalidGraphicsContext: return "invalid OpenGL or DirectX context";
+        case cudaErrorAlreadyMapped: return "resource already mapped";
+        case cudaErrorNotMapped: return "resource not mapped";
         case cudaErrorCooperativeLaunchTooLarge: return "too many blocks in cooperative launch";
     }
     return "unknown error";

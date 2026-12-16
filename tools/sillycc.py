@@ -283,6 +283,26 @@ def take_device_fns(src):
 SHARED_DECL = re.compile(r"(?<!extern )(?:static\s+)?__shared__\s+(?:__align__\(\d+\)\s*)?([^;=(){}\n]+?)[ \t]+(\w+)[ \t]*((?:\[[^\]\n]*\])*)[ \t]*;")
 
 
+# Metal built-ins CUDA lacks: a CUDA program's own helper of the same name would be
+# ambiguous with metal::name under `using namespace metal`, so it gets renamed.
+METAL_ONLY_FNS = {"clamp", "saturate", "mix", "step", "smoothstep", "sign", "length", "length_squared", "dot",
+                  "cross", "normalize", "distance", "distance_squared", "reflect", "refract", "faceforward",
+                  "fract", "select", "all", "any", "rsqrt", "median3", "max3", "min3", "absdiff", "popcount",
+                  "rotate", "extract_bits", "insert_bits", "reverse_bits", "mulhi", "madhi", "madsat",
+                  "addsat", "subsat", "fmax3", "fmin3", "fmedian3", "radians", "degrees", "determinant",
+                  "transpose", "fma"}
+
+
+def rename_helper(name):
+    return f"__silly_u_{name}" if name in METAL_ONLY_FNS else name
+
+
+def rename_calls(body, helpers):
+    for old in {f["orig"] for f in helpers if f["name"] != f["orig"]}:
+        body = re.sub(rf"(?<![\w.:>]){old}(\s*(?:<[^;{{}}()]*?>)?\s*\()", rf"__silly_u_{old}\1", body)
+    return body
+
+
 def take_helper_shared(fn):
     """Metal only allows threadgroup variables at kernel scope. A helper's
     __shared__ variables move into a struct (templated like the helper) that
@@ -309,10 +329,10 @@ def add_shared_args(body, helpers, where):
         pat, i = call_re(f["name"]), 0
         while m := pat.search(body, i):
             if where != "kernel":
-                die(f"{where}: calls __device__ '{f['name']}', which has __shared__ variables; "
+                die(f"{where}: calls __device__ '{f['orig']}', which has __shared__ variables; "
                     "only kernels may call such helpers")
             if templated and not m.group(1):
-                die(f"call to '{f['name']}' needs explicit template args (it has __shared__ variables)")
+                die(f"call to '{f['orig']}' needs explicit template args (it has __shared__ variables)")
             ty = f"__silly_sh_{f['name']}{' '.join((m.group(1) or '').split())}"
             var = decls.setdefault(ty, f"__silly_sh{len(decls)}")
             end = match(body, m.end() - 1, "(", ")")
@@ -387,6 +407,11 @@ def swizzle(t):
 
 def value_type(expr, params, body):
     """Best guess at the C type of a surface write's value expression."""
+    if m := re.match(r"\s*(?:make_(\w+)|\(\s*([\w ]+?)\s*\)|(\w+?[1-4]))\s*\(?", expr):  # make_T(..), (T)x, T(..)
+        if t := m.group(1) or m.group(2) or (m.group(3) if re.match(r"\s*\w+\s*\(", expr) else None):
+            return t
+    if re.match(r"\s*-?\d+[uU]?\s*$", expr):
+        return "unsigned int" if expr.strip()[-1] in "uU" else "int"
     m = re.match(r"\s*(\w+)\s*(\[)?", expr)
     if m:
         for t, n in params:
@@ -597,13 +622,15 @@ def translate(src, path="input.cu", info=None):
     src, helpers = take_device_fns(src)
     fmts = {}  # printf/assert format id -> string
     for f in helpers:
-        f["body"] = rewrite_io(f["body"], fmts, path, f["name"], f["line"])
+        f["orig"], f["name"] = f["name"], rename_helper(f["name"])
+    for f in helpers:
+        f["body"] = rename_calls(rewrite_io(f["body"], fmts, path, f["orig"], f["line"]), helpers)
         take_helper_shared(f)
     for f in helpers:
-        add_shared_args(f["body"], helpers, f"__device__ '{f['name']}'")
+        add_shared_args(f["body"], helpers, f"__device__ '{f['orig']}'")
     for f in helpers:
         if any(uses(f["body"], n) for _, n, _ in consts):
-            die(f"__device__ '{f['name']}': __constant__ inside helpers unsupported, use it in the kernel")
+            die(f"__device__ '{f['orig']}': __constant__ inside helpers unsupported, use it in the kernel")
     needs = builtin_users(helpers)
     shared_msl = "".join(m + "\n" for m in DEFINE.findall(src))
     shared_msl += "".join(m + "\n" for m in NS_LINE.findall(src))
@@ -626,7 +653,7 @@ def translate(src, path="input.cu", info=None):
         raw_params = split_top(src[m.end():pend - 1])
         bstart = src.index("{", pend)
         bend = match(src, bstart, "{", "}")
-        body = rewrite_io(src[bstart:bend], fmts, path, name, src.count("\n", 0, bstart) + 1)
+        body = rename_calls(rewrite_io(src[bstart:bend], fmts, path, name, src.count("\n", 0, bstart) + 1), helpers)
         used = [c for c in consts if uses(body, c[1])]
         if m.group(1) is None:
             variants = [(name, "", {})]
@@ -722,7 +749,12 @@ def build_metallibs(msl, where):
         libs, failed = {}, False
         for name, p in procs.items():
             _, err = p.communicate()
-            if p.returncode:
+            if p.returncode and "'double' is not supported in Metal" in err:
+                # nvcc would build it; it just can't run here. Keep the build going so the
+                # program can check the device and skip it; launching it fails at run time.
+                print(f"{where}: warning: kernel '{name}' uses double precision, which Apple GPUs lack;"
+                      " launching it will fail", file=sys.stderr)
+            elif p.returncode:
                 failed = True
                 print(f"{where}: error: kernel '{name}' failed to compile for Metal:\n{err}", file=sys.stderr)
             else:
@@ -733,20 +765,22 @@ def build_metallibs(msl, where):
     return libs
 
 
-def embed(host, libs):
-    """Put the compiled libraries (or none) in front of the translated host code."""
+def embed(host, libs, names):
+    """Put the compiled libraries (or none) in front of the translated host code.
+    Kernels without one compile from their Metal source at first launch."""
     first, rest = host.split("\n", 1)
     if not libs:
         return f"{first}\n#define SILLY_LIB(n) nullptr, 0\n{rest}"
-    arrays = "".join(f"static const unsigned char __silly_lib_{n}[] = {{{','.join(map(str, b))}}};\n"
-                     for n, b in libs.items())
+    arrays = "".join(f"static const unsigned char __silly_lib_{n}[] = {{{','.join(map(str, libs[n]))}}};\n"
+                     if n in libs else f"static const unsigned char* const __silly_lib_{n} = nullptr;\n"
+                     for n in names)
     return f"{first}\n{arrays}#define SILLY_LIB(n) __silly_lib_##n, sizeof(__silly_lib_##n)\n{rest}"
 
 
 def compile_cu(src, path):
     """Full .cu -> host C++ pipeline used by sillynvcc and CMake."""
     host, msl = translate(src, path)
-    return embed(host, build_metallibs(msl, path))
+    return embed(host, build_metallibs(msl, path), msl)
 
 
 SCALAR_SIZES = {1: "char signed_char unsigned_char uchar bool int8_t uint8_t",

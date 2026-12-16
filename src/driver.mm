@@ -96,7 +96,41 @@ struct CUfunc_st {
     std::vector<unsigned char> lib;
     std::vector<silly_param> params;
     std::vector<size_t> aligns;
+    // Legacy launch state (cuFuncSetBlockShape, cuParamSet*, cuLaunchGrid).
+    dim3 block;
+    unsigned sharedBytes = 0;
+    std::vector<unsigned char> paramBuf;
 };
+
+static std::string slurp(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    std::ostringstream s;
+    s << in.rdbuf();
+    return s.str();
+}
+
+// Run a translator script (sillycc --module, ptx2msl) on `src`: the module text, or "" with `log` set.
+typedef std::vector<std::pair<std::string, std::string>> Files;
+static std::string translate(const char* script, const char* flag, const std::string& src, const char* name,
+                             std::string& log, const Files& extra = {}) {
+    char dir[] = "/tmp/sillycuda-jit-XXXXXX";
+    if (!mkdtemp(dir)) {
+        log = "cannot create a temporary directory";
+        return "";
+    }
+    std::string base = dir;
+    for (auto& f : extra) std::ofstream(base + "/" + f.first) << f.second;  // quoted #includes resolve here
+    std::ofstream(base + "/" + name) << src;
+    std::string cmd = std::string("/usr/bin/env python3 '" SILLY_TOOLS_DIR "/") + script + "' " + flag + " '" + base +
+                      "/" + name + "' -o '" + base + "/module' 2> '" + base + "/log'";
+    int rc = system(cmd.c_str());
+    log = slurp(base + "/log");
+    std::string out = rc == 0 ? slurp(base + "/module") : "";
+    system(("rm -rf '" + base + "'").c_str());
+    return out;
+}
+
+static std::string jitLog;  // last module load's compiler output, for CU_JIT_*_LOG_BUFFER
 struct CUmod_st {
     std::map<std::string, std::unique_ptr<CUfunc_st>> fns;
     std::vector<std::string> formatTexts;
@@ -106,8 +140,18 @@ struct CUmod_st {
 CUresult cuModuleLoadData(CUmodule* m, const void* image) {
     const char* text = (const char*)image;
     static const char magic[] = "SILLYMOD1\n";
-    if (!m || !text || strncmp(text, magic, sizeof magic - 1)) {
-        fprintf(stderr, "sillyCUDA: not a sillyCUDA module (build kernels with `sillynvcc -fatbin`, or use NVRTC)\n");
+    jitLog.clear();
+    if (!m || !text) return CUDA_ERROR_INVALID_VALUE;
+    if (strncmp(text, magic, sizeof magic - 1)) {
+        if (strstr(text, ".entry") && strstr(text, ".version")) {  // PTX: JIT it to Metal
+            std::string mod = translate("ptx2msl.py", "", text, "module.ptx", jitLog);
+            if (mod.empty()) {
+                fprintf(stderr, "sillyCUDA: PTX JIT failed: %s", jitLog.c_str());
+                return CUDA_ERROR_INVALID_PTX;
+            }
+            return cuModuleLoadData(m, mod.c_str());
+        }
+        fprintf(stderr, "sillyCUDA: not a sillyCUDA module or PTX (build kernels with `sillynvcc -fatbin`)\n");
         return CUDA_ERROR_INVALID_IMAGE;
     }
     NSData* json = [NSData dataWithBytes:text + sizeof magic - 1 length:strlen(text) - (sizeof magic - 1)];
@@ -152,8 +196,25 @@ CUresult cuModuleLoadData(CUmodule* m, const void* image) {
     return CUDA_SUCCESS;
 }
 
-CUresult cuModuleLoadDataEx(CUmodule* m, const void* image, unsigned, void*, void**) {
-    return cuModuleLoadData(m, image);
+CUresult cuModuleLoadDataEx(CUmodule* m, const void* image, unsigned n, CUjit_option* options, void** values) {
+    std::string saved;
+    CUresult r = cuModuleLoadData(m, image);
+    // Hand the compiler output back through the log-buffer options, like the real JIT.
+    size_t infoSize = 0, errorSize = 0;
+    char *info = nullptr, *error = nullptr;
+    for (unsigned i = 0; options && values && i < n; i++) {
+        size_t v = (size_t)values[i];
+        switch (options[i]) {
+            case CU_JIT_INFO_LOG_BUFFER: info = (char*)values[i]; break;
+            case CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES: infoSize = v; break;
+            case CU_JIT_ERROR_LOG_BUFFER: error = (char*)values[i]; break;
+            case CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES: errorSize = v; break;
+            default: break;  // register limits, optimization levels: Metal decides
+        }
+    }
+    if (info && infoSize) snprintf(info, infoSize, "%s", r == CUDA_SUCCESS ? jitLog.c_str() : "");
+    if (error && errorSize) snprintf(error, errorSize, "%s", r == CUDA_SUCCESS ? "" : jitLog.c_str());
+    return r;
 }
 
 CUresult cuModuleLoad(CUmodule* m, const char* path) {
@@ -206,6 +267,42 @@ CUresult cuLaunchKernel(CUfunction f, unsigned gx, unsigned gy, unsigned gz, uns
     }
     return R(silly_launch(f->k, dim3(gx, gy, gz), dim3(bx, by, bz), sharedBytes, s, args.data(), args.size()));
 }
+
+// ---- legacy launch API ----
+
+CUresult cuFuncSetBlockShape(CUfunction f, int x, int y, int z) {
+    if (!f || x < 1 || y < 1 || z < 1) return CUDA_ERROR_INVALID_VALUE;
+    f->block = dim3(x, y, z);
+    return CUDA_SUCCESS;
+}
+CUresult cuFuncSetSharedSize(CUfunction f, unsigned bytes) {
+    if (!f) return CUDA_ERROR_INVALID_HANDLE;
+    f->sharedBytes = bytes;
+    return CUDA_SUCCESS;
+}
+CUresult cuParamSetSize(CUfunction f, unsigned bytes) {
+    if (!f) return CUDA_ERROR_INVALID_HANDLE;
+    f->paramBuf.resize(bytes);
+    return CUDA_SUCCESS;
+}
+CUresult cuParamSetv(CUfunction f, int offset, void* p, unsigned bytes) {
+    if (!f || offset < 0 || (!p && bytes)) return CUDA_ERROR_INVALID_VALUE;
+    if (f->paramBuf.size() < offset + bytes) f->paramBuf.resize(offset + bytes);
+    memcpy(f->paramBuf.data() + offset, p, bytes);
+    return CUDA_SUCCESS;
+}
+CUresult cuParamSeti(CUfunction f, int offset, unsigned value) { return cuParamSetv(f, offset, &value, sizeof value); }
+CUresult cuParamSetf(CUfunction f, int offset, float value) { return cuParamSetv(f, offset, &value, sizeof value); }
+CUresult cuLaunchGridAsync(CUfunction f, int gx, int gy, CUstream s) {
+    if (!f) return CUDA_ERROR_INVALID_HANDLE;
+    size_t size = f->paramBuf.size();
+    void* extra[] = {CU_LAUNCH_PARAM_BUFFER_POINTER, f->paramBuf.data(), CU_LAUNCH_PARAM_BUFFER_SIZE, &size,
+                     CU_LAUNCH_PARAM_END};
+    return cuLaunchKernel(f, gx, gy, 1, f->block.x, f->block.y, f->block.z, f->sharedBytes, s, nullptr,
+                          f->params.empty() ? nullptr : extra);
+}
+CUresult cuLaunchGrid(CUfunction f, int gx, int gy) { return cuLaunchGridAsync(f, gx, gy, nullptr); }
+CUresult cuLaunch(CUfunction f) { return cuLaunchGridAsync(f, 1, 1, nullptr); }
 
 CUresult cuFuncGetAttribute(int* v, int attr, CUfunction f) {
     cudaFuncAttributes a;
@@ -370,7 +467,7 @@ CUresult cuSurfObjectDestroy(CUsurfObject s) { return R(cudaDestroySurfaceObject
 
 struct _nvrtcProgram {
     std::string src, name, module, log;
-    std::vector<std::pair<std::string, std::string>> headers;
+    Files headers;
 };
 
 const char* nvrtcGetErrorString(nvrtcResult r) {
@@ -402,29 +499,13 @@ nvrtcResult nvrtcDestroyProgram(nvrtcProgram* p) {
     return NVRTC_SUCCESS;
 }
 
-static std::string slurp(const std::string& path) {
-    std::ifstream in(path, std::ios::binary);
-    std::ostringstream s;
-    s << in.rdbuf();
-    return s.str();
-}
-
 // Options (--gpu-architecture & co.) don't apply to Metal and are ignored.
 nvrtcResult nvrtcCompileProgram(nvrtcProgram p, int, const char* const*) {
     if (!p) return NVRTC_ERROR_INVALID_PROGRAM;
-    char dir[] = "/tmp/sillynvrtc-XXXXXX";
-    if (!mkdtemp(dir)) return NVRTC_ERROR_INTERNAL_ERROR;
-    std::string base = dir, name = p->name.substr(p->name.find_last_of('/') + 1);
+    std::string name = p->name.substr(p->name.find_last_of('/') + 1);
     if (name.size() < 3 || name.compare(name.size() - 3, 3, ".cu")) name += ".cu";
-    for (auto& h : p->headers) std::ofstream(base + "/" + h.first) << h.second;  // quoted #includes resolve here
-    std::ofstream(base + "/" + name) << p->src;
-    std::string cmd = "/usr/bin/env python3 '" SILLY_TOOLS_DIR "/sillycc.py' --module '" + base + "/" + name +
-                      "' -o '" + base + "/module' 2> '" + base + "/log'";
-    int rc = system(cmd.c_str());
-    p->log = slurp(base + "/log");
-    p->module = rc == 0 ? slurp(base + "/module") : "";
-    system(("rm -rf '" + base + "'").c_str());
-    return rc == 0 ? NVRTC_SUCCESS : NVRTC_ERROR_COMPILATION;
+    p->module = translate("sillycc.py", "--module", p->src, name.c_str(), p->log, p->headers);
+    return p->module.empty() ? NVRTC_ERROR_COMPILATION : NVRTC_SUCCESS;
 }
 
 static nvrtcResult moduleSize(nvrtcProgram p, size_t* n) {

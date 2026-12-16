@@ -22,6 +22,7 @@ enum cudaError_enum {
     CUDA_ERROR_INVALID_DEVICE = 101,
     CUDA_ERROR_INVALID_IMAGE = 200,
     CUDA_ERROR_INVALID_CONTEXT = 201,
+    CUDA_ERROR_INVALID_PTX = 218,
     CUDA_ERROR_FILE_NOT_FOUND = 301,
     CUDA_ERROR_INVALID_HANDLE = 400,
     CUDA_ERROR_NOT_FOUND = 500,
@@ -111,16 +112,36 @@ CUresult cuCtxPushCurrent(CUcontext c);
 CUresult cuCtxPopCurrent(CUcontext* c);
 CUresult cuDevicePrimaryCtxRetain(CUcontext* c, CUdevice d);
 CUresult cuDevicePrimaryCtxRelease(CUdevice d);
-#define cuCtxDestroy_v2 cuCtxDestroy
 
 CUresult cuModuleLoad(CUmodule* m, const char* path);
 CUresult cuModuleLoadData(CUmodule* m, const void* image);
-CUresult cuModuleLoadDataEx(CUmodule* m, const void* image, unsigned n, void* options, void** values);
+enum CUjit_option {
+    CU_JIT_MAX_REGISTERS = 0,
+    CU_JIT_THREADS_PER_BLOCK = 1,
+    CU_JIT_WALL_TIME = 2,
+    CU_JIT_INFO_LOG_BUFFER = 3,
+    CU_JIT_INFO_LOG_BUFFER_SIZE_BYTES = 4,
+    CU_JIT_ERROR_LOG_BUFFER = 5,
+    CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES = 6,
+    CU_JIT_OPTIMIZATION_LEVEL = 7,
+};
+// Images are sillyCUDA modules (sillynvcc -fatbin, NVRTC) or PTX, translated to Metal on load.
+CUresult cuModuleLoadDataEx(CUmodule* m, const void* image, unsigned n, CUjit_option* options, void** values);
 CUresult cuModuleUnload(CUmodule m);
 CUresult cuModuleGetFunction(CUfunction* f, CUmodule m, const char* name);
 CUresult cuLaunchKernel(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz,
                         unsigned sharedBytes, CUstream s, void** params, void** extra);
 CUresult cuFuncGetAttribute(int* v, int attr, CUfunction f);
+// Legacy (pre-4.0) launch API: block shape and parameters are set on the function.
+CUresult cuFuncSetBlockShape(CUfunction f, int x, int y, int z);
+CUresult cuFuncSetSharedSize(CUfunction f, unsigned bytes);
+CUresult cuParamSetSize(CUfunction f, unsigned bytes);
+CUresult cuParamSeti(CUfunction f, int offset, unsigned value);
+CUresult cuParamSetf(CUfunction f, int offset, float value);
+CUresult cuParamSetv(CUfunction f, int offset, void* p, unsigned bytes);
+CUresult cuLaunch(CUfunction f);
+CUresult cuLaunchGrid(CUfunction f, int gx, int gy);
+CUresult cuLaunchGridAsync(CUfunction f, int gx, int gy, CUstream s);
 typedef size_t (*CUoccupancyB2DSize)(int blockSize);
 CUresult cuOccupancyMaxPotentialBlockSize(int* minGrid, int* block, CUfunction f, CUoccupancyB2DSize smem,
                                           size_t smemBytes, int limit);
@@ -137,10 +158,6 @@ CUresult cuMemcpyDtoHAsync(void* dst, CUdeviceptr src, size_t n, CUstream s);
 CUresult cuMemsetD8(CUdeviceptr p, unsigned char v, size_t n);
 CUresult cuMemsetD32(CUdeviceptr p, unsigned v, size_t n);
 CUresult cuMemGetInfo(size_t* freeBytes, size_t* total);
-#define cuMemAlloc_v2 cuMemAlloc
-#define cuMemFree_v2 cuMemFree
-#define cuMemcpyHtoD_v2 cuMemcpyHtoD
-#define cuMemcpyDtoH_v2 cuMemcpyDtoH
 
 CUresult cuStreamCreate(CUstream* s, unsigned flags);
 CUresult cuStreamDestroy(CUstream s);
@@ -187,7 +204,6 @@ struct CUDA_MEMCPY2D {
     size_t WidthInBytes, Height;
 };
 CUresult cuMemcpy2D(const CUDA_MEMCPY2D* p);
-#define cuMemcpy2D_v2 cuMemcpy2D
 
 enum CUresourcetype { CU_RESOURCE_TYPE_ARRAY, CU_RESOURCE_TYPE_MIPMAPPED_ARRAY, CU_RESOURCE_TYPE_LINEAR,
                       CU_RESOURCE_TYPE_PITCH2D };

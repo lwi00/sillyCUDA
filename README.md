@@ -52,14 +52,16 @@ Currently, the project is in the **initial development phase**.
 | Textures and surfaces (arrays, pitched, linear, layered, cubemap, 3D) | ✅ Done |
 | Driver API (`cuda.h`: modules, `cuLaunchKernel`, arrays, texture objects) | ✅ Done |
 | NVRTC (runtime compilation of CUDA source) | ✅ Done |
+| PTX JIT (`cuModuleLoadData` on PTX: scalar subset) | ✅ Done |
+| Drop-in `libcuda.dylib` for programs that `dlopen` the driver | ✅ Done |
 | OpenGL interop (`cuda_gl_interop.h`: buffers and textures) | ✅ Done (copies at map/unmap) |
 | Grid-wide sync / cooperative launch | ❌ Metal can't guarantee co-resident blocks |
 | Virtual memory management (`cuMemMap` & co.) | ❌ Metal can't map memory at chosen addresses |
 | Double precision in kernels | ❌ Apple GPUs have no fp64 (such kernels build with a warning; launching them fails) |
 
-Of NVIDIA's 37 `cuda-samples` intro programs, 26 build and pass unmodified, and 4 more correctly waive (simpleP2P needs 2 GPUs, simpleAttributes needs persisting L2, vectorAddMMAP needs virtual memory management, simpleAWBarrier needs cooperative launch). The two OpenGL samples build and run; their headless tests need NVIDIA's reference data files. The rest need OpenMP (`brew install libomp`), MPI, NVIDIA's own driver library with PTX (matrixMulDynlinkJIT), or a macOS port of the samples' multi-process helper (simpleIPC).
+Of NVIDIA's 37 `cuda-samples` intro programs, 27 build and pass unmodified, and 4 more correctly waive (simpleP2P needs 2 GPUs, simpleAttributes needs persisting L2, vectorAddMMAP needs virtual memory management, simpleAWBarrier needs cooperative launch). The two OpenGL samples build and run; their headless tests need NVIDIA's reference data files. The rest need OpenMP (`brew install libomp`) or MPI, or are not supported on macOS/ARM by NVIDIA itself (simpleIPC).
 
-Driver-API programs load kernels from a module: `sillynvcc -fatbin kernels.cu -o kernels.fatbin` (also `-cubin`/`-ptx`) writes one that `cuModuleLoad` accepts; NVRTC produces the same format at run time.
+Driver-API programs load kernels from a module or from PTX (translated to Metal on load by `tools/ptx2msl.py`). Programs that `dlopen` NVIDIA's driver run on `build/libcuda.dylib` with `DYLD_LIBRARY_PATH=build`. Driver-API modules: `sillynvcc -fatbin kernels.cu -o kernels.fatbin` (also `-cubin`/`-ptx`) writes one that `cuModuleLoad` accepts; NVRTC produces the same format at run time.
 
 If `xcrun metal` reports a missing Metal Toolchain (common right after an Xcode update), run `xcodebuild -downloadComponent MetalToolchain`, or point `SILLYCC_METAL` at a `metal` binary. Without one, kernels still work but compile at first launch instead of at build time.
 

@@ -1,13 +1,22 @@
 cmake_minimum_required(VERSION 3.20)
-project(sillyCUDA LANGUAGES CXX OBJCXX)
+project(sillyCUDA LANGUAGES C CXX OBJCXX)
 set(CMAKE_CXX_STANDARD 17)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
-add_library(sillycuda STATIC src/runtime.mm src/driver.mm src/gl_interop.mm)
+add_library(sillycuda STATIC src/runtime.mm src/driver.mm src/driver_abi.mm src/gl_interop.mm)
 target_compile_definitions(sillycuda PRIVATE SILLY_TOOLS_DIR="${PROJECT_SOURCE_DIR}/tools")
 target_include_directories(sillycuda PUBLIC include)
 target_compile_options(sillycuda PRIVATE -fobjc-arc)
 target_link_libraries(sillycuda PUBLIC "-framework Metal" "-framework Foundation" "-framework IOKit" "-framework OpenGL")
+
+# Drop-in libcuda.dylib for programs that dlopen NVIDIA's driver (cuda_drvapi_dynlink):
+# run them with DYLD_LIBRARY_PATH=<this build dir>. The whole runtime goes in.
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/libcuda_empty.c "")
+add_library(cuda_dylib SHARED ${CMAKE_CURRENT_BINARY_DIR}/libcuda_empty.c)
+set_target_properties(cuda_dylib PROPERTIES OUTPUT_NAME cuda LINKER_LANGUAGE CXX)
+target_link_libraries(cuda_dylib PRIVATE "-Wl,-force_load,$<TARGET_FILE:sillycuda>"
+  "-framework Metal" "-framework Foundation" "-framework IOKit" "-framework OpenGL")
+add_dependencies(cuda_dylib sillycuda)
 
 # sillycuda_add_executable(name file.cu): translate with sillycc, build, link the runtime.
 function(sillycuda_add_executable name cu)
@@ -35,6 +44,9 @@ add_custom_command(OUTPUT ${module}
 add_executable(driver_api tests/driver_api.cpp ${module})
 target_link_libraries(driver_api sillycuda)
 add_test(NAME driver_api COMMAND driver_api ${module})
+add_executable(ptx_jit tests/ptx_jit.cpp)
+target_link_libraries(ptx_jit sillycuda)
+add_test(NAME ptx_jit COMMAND ptx_jit)
 
 # The nvcc-style driver, end to end: build an unmodified sample and run it.
 set(NVCC ${PROJECT_SOURCE_DIR}/tools/sillynvcc)

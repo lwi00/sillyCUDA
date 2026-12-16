@@ -1,8 +1,10 @@
-// sillyCUDA cuBLAS subset on Accelerate. Each call becomes a host function on
-// the handle's stream (cudaLaunchHostFunc), so it runs after earlier GPU work
-// in that stream and before later work, as a cuBLAS kernel would.
+// sillyCUDA cuBLAS subset. Sgemm runs on the GPU through Metal Performance
+// Shaders; everything else (and Sgemm when MPS can't take it) runs on Accelerate
+// as a host function on the handle's stream (cudaLaunchHostFunc), so it runs
+// after earlier GPU work in that stream and before later work, as cuBLAS would.
 #define ACCELERATE_NEW_LAPACK
 #include <Accelerate/Accelerate.h>
+#import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #include <functional>
 #include "cublas_v2.h"
 
@@ -114,9 +116,43 @@ cublasStatus_t cublasDgemv(cublasHandle_t h, cublasOperation_t t, int m, int n, 
                            int lda, const double* x, int incx, const double* beta, double* y, int incy) {
     return gemv(h, t, m, n, alpha, A, lda, x, incx, beta, y, incy, cblas_dgemv);
 }
+bool silly_encode(cudaStream_t st, int n, const void* const* ptrs, const size_t* sizes,
+                  void (^encode)(id<MTLCommandBuffer>, NSArray<id<MTLBuffer>>*, const NSUInteger*));
+
+// A column-major r x c matrix with leading dimension ld is, read row-major, its
+// c x r transpose with rows ld floats apart. So C = op(A) op(B) is computed as
+// C^T = op(B)^T op(A)^T on those row-major views, with no data movement.
+static bool mpsSgemm(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k, float alpha,
+                     const float* A, int lda, const float* B, int ldb, float beta, float* C, int ldc) {
+    int ar = ta == CUBLAS_OP_N ? m : k, ac = ta == CUBLAS_OP_N ? k : m;  // A as stored, column-major
+    int br = tb == CUBLAS_OP_N ? k : n, bc = tb == CUBLAS_OP_N ? n : k;
+    if (!m || !n || !k || lda < ar || ldb < br) return false;
+    const void* ptrs[] = {A, B, C};
+    size_t sizes[] = {(size_t)ac * lda * 4, (size_t)bc * ldb * 4, (size_t)n * ldc * 4};
+    return silly_encode(h->stream, 3, ptrs, sizes, ^(id<MTLCommandBuffer> cb, NSArray<id<MTLBuffer>>* b, const NSUInteger* off) {
+        auto mat = [&](int i, int rows, int cols, int ld) {
+            MPSMatrixDescriptor* d = [MPSMatrixDescriptor matrixDescriptorWithRows:rows columns:cols
+                                                                          rowBytes:(NSUInteger)ld * 4
+                                                                          dataType:MPSDataTypeFloat32];
+            return [[MPSMatrix alloc] initWithBuffer:b[i] offset:off[i] descriptor:d];
+        };
+        MPSMatrixMultiplication* mm = [[MPSMatrixMultiplication alloc] initWithDevice:cb.device
+                                                                    transposeLeft:tb != CUBLAS_OP_N
+                                                                   transposeRight:ta != CUBLAS_OP_N
+                                                                       resultRows:n resultColumns:m
+                                                                  interiorColumns:k alpha:alpha beta:beta];
+        [mm encodeToCommandBuffer:cb leftMatrix:mat(1, bc, br, ldb) rightMatrix:mat(0, ac, ar, lda)
+                     resultMatrix:mat(2, n, m, ldc)];
+    });
+}
+
 cublasStatus_t cublasSgemm(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k,
                            const float* alpha, const float* A, int lda, const float* B, int ldb, const float* beta,
                            float* C, int ldc) {
+    // Device pointer mode reads alpha/beta when the call runs, which MPS can't: CPU path.
+    if (h && h->mode == CUBLAS_POINTER_MODE_HOST && alpha && beta && ldc >= (m > 1 ? m : 1) &&
+        mpsSgemm(h, ta, tb, m, n, k, *alpha, A, lda, B, ldb, *beta, C, ldc))
+        return CUBLAS_STATUS_SUCCESS;
     return gemm(h, ta, tb, m, n, k, alpha, A, lda, B, ldb, beta, C, ldc, cblas_sgemm);
 }
 cublasStatus_t cublasDgemm(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k,

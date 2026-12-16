@@ -137,6 +137,6 @@ int main() {
     const float one = 1, zero = 0;  // column-major: C^T = B^T A^T, so pass (A, B) as row-major product A*B
     ms = gpuMs([&] { cublasSgemm(hd, CUBLAS_OP_T, CUBLAS_OP_T, N, N, N, &one, dA, N, dB, N, &zero, dC, N); }, 3);
     checkC("cublasSgemm", true);
-    printf("%-36s %8.1f GFLOP/s\n", "cublasSgemm 2048 (Accelerate, CPU)", flop / (ms / 1e3) / 1e9);
+    printf("%-36s %8.1f GFLOP/s\n", "cublasSgemm 2048 (MPS, GPU)", flop / (ms / 1e3) / 1e9);
     printf("all results verified\n");
 }

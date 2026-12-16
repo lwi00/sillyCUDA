@@ -52,7 +52,7 @@ Currently, the project is in the **initial development phase**.
 | Textures and surfaces (arrays, pitched, linear, layered, cubemap, 3D) | ✅ Done |
 | Driver API (`cuda.h`: modules, `cuLaunchKernel`, arrays, texture objects) | ✅ Done |
 | NVRTC (runtime compilation of CUDA source) | ✅ Done |
-| cuBLAS subset (gemv, gemm, axpy, dot; on Accelerate, stream-ordered) | ✅ Done |
+| cuBLAS subset (gemv, gemm, axpy, dot; Sgemm on the GPU via MPS, the rest on Accelerate; stream-ordered) | ✅ Done |
 | OpenMP without libomp (spec's serial stub routines, one thread) | ✅ Done |
 | CUDA IPC (`cudaIpc*` memory and interprocess events) | ✅ Done |
 | PTX JIT (`cuModuleLoadData` on PTX: scalar subset) | ✅ Done |
@@ -108,7 +108,7 @@ tools/sillynvcc -O2 bench/bench.cu -lcublas -o build/sillybench && build/sillybe
 python3 bench/mlx_baseline.py
 ```
 
-On an M4 Mac mini: ~94 GB/s copy and reduction bandwidth (MLX: ~80), 0.5 µs per queued launch, ~97 µs launch+sync round trip (MLX tiny op: ~178 µs), 555 GFLOP/s for a CUDA shared-memory tiled SGEMM, against 3 TFLOP/s for MLX's tuned matmul. `cublasSgemm` runs on the CPU through Accelerate (~1.6 TFLOP/s).
+On an M4 Mac mini: ~94 GB/s copy and reduction bandwidth (MLX: ~80), 0.5 µs per queued launch, ~97 µs launch+sync round trip (MLX tiny op: ~178 µs), 555 GFLOP/s for a CUDA shared-memory tiled SGEMM, against 3 TFLOP/s for MLX's tuned matmul. `cublasSgemm` runs on the GPU through Metal Performance Shaders: ~2.8 TFLOP/s.
 
 ## 🤝 Contributing
 This is an open journey! Whether you are a student learning compilers, a graphics engineer, contributions are welcome.

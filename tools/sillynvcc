@@ -23,7 +23,7 @@ import sillycc  # noqa: E402
 
 INCLUDE = os.path.join(ROOT, "include")
 RUNTIME = [os.path.join(ROOT, "src", n) for n in ("runtime.mm", "driver.mm", "driver_abi.mm", "gl_interop.mm", "cublas.mm")]
-FRAMEWORKS = ["-framework", "Metal", "-framework", "Foundation", "-framework", "IOKit", "-framework", "OpenGL", "-framework", "Accelerate"]
+FRAMEWORKS = ["-framework", "Metal", "-framework", "Foundation", "-framework", "IOKit", "-framework", "OpenGL", "-framework", "Accelerate", "-framework", "MetalPerformanceShaders"]
 # Linux GL libraries a CUDA build passes, as macOS frameworks.
 GL_LIBS = {"-lGL": ["-framework", "OpenGL"], "-lGLU": ["-framework", "OpenGL"], "-lglut": ["-framework", "GLUT"]}
 # Flags that only matter to NVIDIA toolchains. Value-taking ones also eat their next arg.

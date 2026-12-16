@@ -1432,6 +1432,29 @@ cudaError_t silly_launch(silly_kernel& k, dim3 grid, dim3 block, size_t shared_b
     return cudaSuccess;
 }
 
+// For runtime libraries (cuBLAS): encodes Metal work on stream st, ordered with its
+// kernels. Each [ptrs[i], ptrs[i] + sizes[i]) must lie in one buffer, else nothing
+// is encoded and it returns false (callers then fall back to the CPU).
+bool silly_encode(cudaStream_t st, int n, const void* const* ptrs, const size_t* sizes,
+                  void (^encode)(id<MTLCommandBuffer>, NSArray<id<MTLBuffer>>*, const NSUInteger*)) {
+    LOCK;
+    if (!init()) return false;
+    NSMutableArray<id<MTLBuffer>>* bufs = [NSMutableArray arrayWithCapacity:n];
+    std::vector<NSUInteger> offs(n);
+    for (int i = 0; i < n; i++) {
+        id<MTLBuffer> b = resolve(ptrs[i], &offs[i], sizes[i]);
+        if (!b) return false;
+        [bufs addObject:b];
+    }
+    CUstream_st* s = S(st);
+    begin(s);
+    ensureOpen(s);
+    endCompute(s);
+    encode(s->open, bufs, offs.data());
+    maybeSubmit(s);
+    return true;
+}
+
 // Filled during static initialization of translated files: a function-local
 // static is constructed on first use, whatever the TU init order.
 static std::map<const void*, silly_kernel*>& registry() {

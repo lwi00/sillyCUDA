@@ -1,0 +1,5 @@
+// sillyCUDA: host side of <cuda/barrier>. ponytail: no device cuda::barrier yet;
+// kernels using it fail to build (add one to tools/silly_device.metal when needed).
+#pragma once
+#include <utility>
+namespace cuda {}

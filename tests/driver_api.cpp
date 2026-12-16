@@ -1,3 +1,4 @@
+#include <unistd.h>
 // Driver API and NVRTC: load a module, launch with kernelParams and with a
 // packed `extra` buffer, compile a kernel at run time.
 #include <cstddef>
@@ -77,6 +78,13 @@ int main(int, char** argv) {
         nvrtcGetProgramLog(prog, len < sizeof log ? log : log);
         return printf("FAIL nvrtc: %s\n", log), 1;
     }
+    // Program names are application data: one with shell syntax must compile and run nothing.
+    nvrtcProgram evil;
+    unlink("sillycuda_pwned");
+    if (nvrtcCreateProgram(&evil, kRuntimeSrc, "a'; touch sillycuda_pwned; echo '", 0, nullptr, nullptr) ||
+        nvrtcCompileProgram(evil, 0, nullptr) || access("sillycuda_pwned", F_OK) == 0)
+        return printf("FAIL nvrtc program name reached a shell\n"), 1;
+    nvrtcDestroyProgram(&evil);
     size_t cubinSize;
     nvrtcGetCUBINSize(prog, &cubinSize);
     char* cubin = new char[cubinSize];

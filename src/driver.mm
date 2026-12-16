@@ -9,11 +9,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
@@ -111,22 +115,48 @@ static std::string slurp(const std::string& path) {
 
 // Run a translator script (sillycc --module, ptx2msl) on `src`: the module text, or "" with `log` set.
 typedef std::vector<std::pair<std::string, std::string>> Files;
-static std::string translate(const char* script, const char* flag, const std::string& src, const char* name,
+static std::string translate(const char* script, const char* flag, const std::string& src, std::string name,
                              std::string& log, const Files& extra = {}) {
     char dir[] = "/tmp/sillycuda-jit-XXXXXX";
     if (!mkdtemp(dir)) {
         log = "cannot create a temporary directory";
         return "";
     }
+    namespace fs = std::filesystem;
     std::string base = dir;
-    for (auto& f : extra) std::ofstream(base + "/" + f.first) << f.second;  // quoted #includes resolve here
-    std::ofstream(base + "/" + name) << src;
-    std::string cmd = std::string("/usr/bin/env python3 '" SILLY_TOOLS_DIR "/") + script + "' " + flag + " '" + base +
-                      "/" + name + "' -o '" + base + "/module' 2> '" + base + "/log'";
-    int rc = system(cmd.c_str());
-    log = slurp(base + "/log");
-    std::string out = rc == 0 ? slurp(base + "/module") : "";
-    system(("rm -rf '" + base + "'").c_str());
+    // Names come from the application (NVRTC program and header names): keep them inside the
+    // temporary directory, and pass them to the translator as arguments, never through a shell.
+    auto inside = [&](const std::string& rel) {
+        fs::path p = fs::path(rel).lexically_normal();
+        return !rel.empty() && p.is_relative() && *p.begin() != "..";
+    };
+    for (auto& f : extra) {  // quoted #includes resolve here
+        if (!inside(f.first)) continue;
+        fs::path p = fs::path(base) / f.first;
+        std::error_code ec;
+        fs::create_directories(p.parent_path(), ec);
+        std::ofstream(p) << f.second;
+    }
+    if (!inside(name)) name = "program.cu";
+    std::string input = base + "/" + name, output = base + "/module", logPath = base + "/log";
+    std::ofstream(input) << src;
+    std::string scriptPath = std::string(SILLY_TOOLS_DIR "/") + script;
+    std::vector<const char*> argv = {"/usr/bin/env", "python3", scriptPath.c_str()};
+    if (*flag) argv.push_back(flag);
+    argv.insert(argv.end(), {input.c_str(), "-o", output.c_str(), nullptr});
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, logPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    extern char** environ;
+    pid_t pid;
+    int status = -1;
+    if (posix_spawn(&pid, argv[0], &actions, nullptr, (char* const*)argv.data(), environ) == 0)
+        waitpid(pid, &status, 0);
+    posix_spawn_file_actions_destroy(&actions);
+    log = slurp(logPath);
+    std::string out = WIFEXITED(status) && WEXITSTATUS(status) == 0 ? slurp(output) : "";
+    std::error_code ec;
+    fs::remove_all(base, ec);
     return out;
 }
 

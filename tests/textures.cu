@@ -1,6 +1,7 @@
 // Texture paths NVIDIA's samples don't cover: unnormalized coordinates, point
 // filtering, pitched and linear memory, uchar4 read as normalized float,
 // integer surfaces, array round trips, and launching through cudaLaunchKernel.
+#include <cuda.h>
 #include <cmath>
 #include <cstdio>
 #include <vector>
@@ -15,6 +16,11 @@ __global__ void fetchLinear(int* out, int n, cudaTextureObject_t tex) {
     if (i < n) out[i] = tex1Dfetch<int>(tex, i) * 2;
 }
 
+// Driver-API handles are integer typedefs; a plain unsigned long long stays a value.
+__global__ void fetchLinearDrv(int* out, int n, CUtexObject tex, unsigned long long tag) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = tex1Dfetch<int>(tex, i) * 2 + (int)tag;
+}
 __global__ void readUnorm(float4* out, int w, cudaTextureObject_t tex) {
     int x = threadIdx.x;
     if (x < w) out[x] = tex2D<float4>(tex, x + 0.5f, 0.5f);
@@ -107,6 +113,22 @@ int main() {
     bool linOk = true;
     for (int i = 0; i < n; i++) linOk &= iout[i] == ints[i] * 2;
     check(linOk, "tex1Dfetch on linear memory");
+    CUtexObject dtex = (CUtexObject)(uintptr_t)ltex;  // what cuTexObjectCreate hands out
+    unsigned long long tag = 7;
+    for (int how = 0; how < 2; how++) {
+        cudaMemset(diout, 0, n * sizeof(int));
+        if (how == 0) {
+            fetchLinearDrv<<<(n + 255) / 256, 256>>>(diout, n, dtex, tag);
+        } else {
+            int nn = n;
+            void* args[] = {&diout, &nn, &dtex, &tag};
+            cudaLaunchKernel((void*)fetchLinearDrv, dim3((n + 255) / 256), dim3(256), args, 0, nullptr);
+        }
+        cudaMemcpy(iout.data(), diout, n * sizeof(int), cudaMemcpyDeviceToHost);
+        bool ok = true;
+        for (int i = 0; i < n; i++) ok &= iout[i] == ints[i] * 2 + 7;
+        check(ok, how ? "CUtexObject kernel param via cudaLaunchKernel" : "CUtexObject kernel param via a chevron launch");
+    }
 
     // 4. uchar4 array read as normalized floats.
     const int uw = 16;

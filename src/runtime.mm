@@ -975,7 +975,7 @@ cudaError_t cudaStreamQuery(cudaStream_t st) {
     if (!init()) return fail(cudaErrorNoDevice);
     CUstream_st* s = S(st);
     submit(s);  // a query must never leave work parked in a batch
-    return busy(s) ? cudaErrorNotReady : cudaSuccess;
+    return busy(s) ? cudaErrorNotReady : collectAsyncError();  // finished work may have failed
 }
 
 cudaError_t cudaStreamWaitEvent(cudaStream_t st, cudaEvent_t e, unsigned) {
@@ -1136,7 +1136,7 @@ cudaError_t cudaEventQuery(cudaEvent_t e) {
     LOCK;
     if (!e) return fail(cudaErrorInvalidResourceHandle);
     if (e->ipc && e->ipc->completed.load() < e->ipc->recorded.load()) return cudaErrorNotReady;
-    return eventDone(e) ? cudaSuccess : cudaErrorNotReady;
+    return eventDone(e) ? collectAsyncError() : cudaErrorNotReady;
 }
 
 cudaError_t cudaEventElapsedTime(float* ms, cudaEvent_t start, cudaEvent_t end) {

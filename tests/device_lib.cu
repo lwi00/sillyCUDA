@@ -83,6 +83,12 @@ int main() {
         bad++;
     }
     checker<<<2, 32>>>(40);
+    cudaError_t q;  // polling must surface the failure too, not report finished work as fine
+    while ((q = cudaStreamQuery(0)) == cudaErrorNotReady) {}
+    if (q != cudaErrorAssert) {
+        printf("cudaStreamQuery: expected cudaErrorAssert, got %s\n", cudaGetErrorName(q));
+        bad++;
+    }
     cudaError_t e = cudaDeviceSynchronize();
     if (e != cudaErrorAssert) {
         printf("expected cudaErrorAssert, got %s\n", cudaGetErrorName(e));

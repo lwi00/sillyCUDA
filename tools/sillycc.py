@@ -217,7 +217,7 @@ def param_default(p):
 
 
 def parse_param(p):
-    p = re.split(r"(?<![=!<>])=(?!=)", p, 1)[0]  # drop a default value
+    p = re.split(r"(?<![=!<>])=(?!=)", p, maxsplit=1)[0]  # drop a default value
     p = p.replace("__restrict__", "").strip()
     m = re.match(r"(.*?)(\w+)$", p, re.S)
     if not m or not m.group(1).strip() or m.group(2) in TYPE_WORDS or \
@@ -533,6 +533,21 @@ TEXTURE_TYPES = ("cudaTextureObject_t", "CUtexObject")
 SURFACE_TYPES = ("cudaSurfaceObject_t", "CUsurfObject")
 
 
+def host_kind(t):
+    """How the runtime binds a kernel parameter of type t. Decided here, not by
+    silly_kind_of<T>: CUtexObject/CUsurfObject are plain integer typedefs."""
+    return ("silly_texture" if t in TEXTURE_TYPES else "silly_surface" if t in SURFACE_TYPES
+            else f"silly_kind_of<{t}>()")
+
+
+def host_arg(t, a):
+    """A launch argument; driver texture/surface handles become the runtime handle they hold."""
+    for types, handle in ((TEXTURE_TYPES, "cudaTextureObject_t"), (SURFACE_TYPES, "cudaSurfaceObject_t")):
+        if t in types:
+            return f"silly_arg::of<{handle}>(({handle})({a}))"
+    return f"silly_arg::of<{t}>({a})"
+
+
 def kernel_param(i, t, n, kinds):
     if t in TEXTURE_TYPES + SURFACE_TYPES:
         if n not in kinds:
@@ -672,8 +687,16 @@ def resolve_if01(src):
                 stack.pop()
             elif m.group(1) == "else":
                 st[0], st[1] = not st[1], True
-            else:  # #elif after a literal #if: keep only if nothing was taken yet (condition left as is: rare)
-                st[0], st[1] = not st[1], True
+            else:  # #elif after a literal #if
+                cond = m.group(2).strip()
+                if st[1]:  # an earlier branch was taken: the rest is dead
+                    st[0] = False
+                elif cond in ("0", "1"):
+                    st[0] = st[1] = cond == "1"
+                else:  # nothing taken yet: the real preprocessor decides, from here to #endif
+                    stack[-1] = None
+                    out.append(f"#if {cond}" if all(x is None or x[0] for x in stack[:-1]) else "")
+                    continue
             out.append("")
             continue
         elif m and m.group(1) == "endif" and stack:
@@ -1036,7 +1059,7 @@ def translate(src, path="input.cu", info=None):
                                PRELUDE + helpers_msl + kernel_msl(inst, params, body, used, helpers, tdecls))
             # One line (JSON escapes are valid C++ here) so line numbers survive. Param
             # sizes and symbols let cudaLaunchKernel((void*)k, ...) pack void** args.
-            ps = ", ".join(f"{{sizeof({t}), silly_kind_of<{t}>()}}" for t, _ in params)
+            ps = ", ".join(f"{{sizeof({t}), {host_kind(t)}}}" for t, _ in params)
             ss = ", ".join(f"silly_arg::sym({n})" for _, n, _ in used)
             pre = (f"static const silly_param __silly_p_{inst}[] = {{{ps}}}; " if params else "") + \
                   (f"static const silly_arg __silly_s_{inst}[] = {{{ss}}}; " if used else "")
@@ -1094,7 +1117,7 @@ def translate(src, path="input.cu", info=None):
             args += defaults[len(args):]  # default arguments
         if len(args) != len(params):
             die(f"kernel '{name}' takes {len(params)} args, launched with {len(args)}")
-        packed = [f"silly_arg::of<{t}>({a})" for (t, _), a in zip(params, args)]
+        packed = [host_arg(t, a) for (t, _), a in zip(params, args)]
         packed += [f"silly_arg::sym({n})" for _, n, _ in used]
         smem = f"(size_t)({cfg[2]})" if len(cfg) > 2 else "0"
         stream = f"(cudaStream_t)({cfg[3]})" if len(cfg) > 3 else "0"

@@ -29,7 +29,15 @@ __constant__ float scaleTable[2];
 #if 0
 __device__ real pick(real a, real b) { return a; }  // dead alternative: must be ignored
 #else
-__device__ real pick(real a, real b) { return fmaxf(a, b); }
+__device__ real pick(real a, real b) {
+#if 0
+    return a;
+#elif SILLY_TEST_UNDEFINED_FEATURE  // #elif after a literal #if keeps its condition: false here
+    return fminf(a, b);
+#else
+    return fmaxf(a, b);
+#endif
+}
 #endif
 
 template <class T>

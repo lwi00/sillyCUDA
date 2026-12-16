@@ -327,3 +327,7 @@ __SILLY_MAKE(uint) __SILLY_MAKE(float) __SILLY_MAKE(long) __SILLY_MAKE(ulong)
 // 24-bit integer multiplies: low 32 bits of the product of the low 24 bits.
 inline int __mul24(int a, int b) { return ((a << 8) >> 8) * ((b << 8) >> 8); }
 inline uint __umul24(uint a, uint b) { return (a & 0xffffffu) * (b & 0xffffffu); }
+
+// CUDA's frexp/modf/sincos take pointers; Metal's take references.
+inline float frexp(float x, thread int* e) { return metal::frexp(x, *e); }
+inline float modf(float x, thread float* i) { return metal::modf(x, *i); }

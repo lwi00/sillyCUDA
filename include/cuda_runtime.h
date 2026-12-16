@@ -6,6 +6,7 @@
 #include <ctime>
 #include <initializer_list>
 #include <type_traits>
+#include <sys/types.h>  // uint, ushort: glibc gives CUDA code these on Linux
 #include "vector_types.h"
 #include "math_functions.h"
 
@@ -14,6 +15,7 @@
 #define __device__
 #define __host__
 #define __constant__
+#define __shared__  // only in device code the translator leaves on the host (e.g. struct methods), never run there
 #define __forceinline__ inline
 #define CUDART_VERSION 12000
 #define CUDART_CB
@@ -46,6 +48,7 @@ enum cudaError_t {
     cudaErrorCooperativeLaunchTooLarge = 720,
     cudaErrorNotSupported = 801,
 };
+typedef cudaError_t cudaError;  // CUDA's enum name; cudaError_t is its typedef
 
 enum cudaMemcpyKind {
     cudaMemcpyHostToHost,
@@ -70,6 +73,27 @@ template <class T> cudaError_t cudaMalloc(T** ptr, size_t size) { return cudaMal
 // Apple Silicon memory is unified: managed == device.
 template <class T> cudaError_t cudaMallocManaged(T** ptr, size_t size, unsigned = 1) { return cudaMalloc((void**)ptr, size); }
 cudaError_t cudaFree(void* ptr);
+// Stream-ordered allocation: Metal has no pools, so these are plain allocations.
+// Freeing early is safe: in-flight command buffers keep their buffers alive.
+typedef struct sillyMemPool* cudaMemPool_t;
+enum cudaMemPoolAttr {
+    cudaMemPoolReuseFollowEventDependencies = 1, cudaMemPoolReuseAllowOpportunistic = 2,
+    cudaMemPoolReuseAllowInternalDependencies = 3, cudaMemPoolAttrReleaseThreshold = 4,
+    cudaMemPoolAttrReservedMemCurrent = 5, cudaMemPoolAttrReservedMemHigh = 6,
+    cudaMemPoolAttrUsedMemCurrent = 7, cudaMemPoolAttrUsedMemHigh = 8,
+};
+inline cudaError_t cudaMallocAsync(void** p, size_t n, cudaStream_t) { return cudaMalloc(p, n); }
+template <class T> cudaError_t cudaMallocAsync(T** p, size_t n, cudaStream_t s) { return cudaMallocAsync((void**)p, n, s); }
+inline cudaError_t cudaMallocFromPoolAsync(void** p, size_t n, cudaMemPool_t, cudaStream_t) { return cudaMalloc(p, n); }
+inline cudaError_t cudaFreeAsync(void* p, cudaStream_t) { return cudaFree(p); }
+inline cudaError_t cudaDeviceGetDefaultMemPool(cudaMemPool_t* pool, int) { *pool = (cudaMemPool_t)1; return cudaSuccess; }
+inline cudaError_t cudaDeviceGetMemPool(cudaMemPool_t* pool, int) { *pool = (cudaMemPool_t)1; return cudaSuccess; }
+inline cudaError_t cudaMemPoolSetAttribute(cudaMemPool_t, cudaMemPoolAttr, void*) { return cudaSuccess; }
+inline cudaError_t cudaMemPoolGetAttribute(cudaMemPool_t, cudaMemPoolAttr, void* v) {
+    *(unsigned long long*)v = 0;
+    return cudaSuccess;
+}
+inline cudaError_t cudaMemPoolTrimTo(cudaMemPool_t, size_t) { return cudaSuccess; }
 // Pinned host memory is just more unified memory.
 template <class T> cudaError_t cudaMallocHost(T** ptr, size_t size) { return cudaMalloc((void**)ptr, size); }
 template <class T> cudaError_t cudaMallocHost(T** ptr, size_t size, unsigned) { return cudaMalloc((void**)ptr, size); }
@@ -107,6 +131,8 @@ enum cudaDeviceAttr {
     cudaDevAttrComputeMode = 20, cudaDevAttrConcurrentKernels = 31, cudaDevAttrMaxThreadsPerMultiProcessor = 39,
     cudaDevAttrAsyncEngineCount = 40, cudaDevAttrUnifiedAddressing = 41, cudaDevAttrComputeCapabilityMajor = 75,
     cudaDevAttrComputeCapabilityMinor = 76, cudaDevAttrGpuOverlap = 15, cudaDevAttrPageableMemoryAccess = 88, cudaDevAttrManagedMemory = 83, cudaDevAttrCooperativeLaunch = 95, cudaDevAttrConcurrentManagedAccess = 89,
+    cudaDevAttrMemoryClockRate = 36, cudaDevAttrGlobalMemoryBusWidth = 37, cudaDevAttrL2CacheSize = 38,
+    cudaDevAttrMemoryPoolsSupported = 115,
 };
 cudaError_t cudaDeviceGetAttribute(int* value, cudaDeviceAttr attr, int device);
 const char* cudaGetErrorName(cudaError_t err);
@@ -190,8 +216,25 @@ template <class T> cudaError_t cudaMemcpyToSymbol(T& sym, const void* src, size_
     return cudaSuccess;
 }
 
+template <class T> cudaError_t cudaMemcpyFromSymbol(void* dst, const T& sym, size_t count, size_t offset = 0,
+                                                    cudaMemcpyKind = cudaMemcpyDeviceToHost) {
+    if (offset + count > sizeof(T)) return cudaErrorInvalidValue;
+    memcpy(dst, (const char*)&sym + offset, count);
+    return cudaSuccess;
+}
+
 cudaError_t cudaStreamCreateWithFlags(cudaStream_t* s, unsigned flags);
 inline cudaError_t cudaStreamCreate(cudaStream_t* s) { return cudaStreamCreateWithFlags(s, cudaStreamDefault); }
+// Metal queues have no priorities: one level, so priority requests are no-ops.
+inline cudaError_t cudaDeviceGetStreamPriorityRange(int* least, int* greatest) {
+    if (least) *least = 0;
+    if (greatest) *greatest = 0;
+    return cudaSuccess;
+}
+inline cudaError_t cudaStreamCreateWithPriority(cudaStream_t* s, unsigned flags, int) {
+    return cudaStreamCreateWithFlags(s, flags);
+}
+inline cudaError_t cudaStreamGetPriority(cudaStream_t, int* p) { *p = 0; return cudaSuccess; }
 cudaError_t cudaStreamSynchronize(cudaStream_t s);
 cudaError_t cudaStreamQuery(cudaStream_t s);
 cudaError_t cudaStreamWaitEvent(cudaStream_t s, cudaEvent_t e, unsigned flags = 0);
@@ -249,6 +292,13 @@ SILLY_CHANNEL(float, 1, cudaChannelFormatKindFloat) SILLY_CHANNEL(int, 1, cudaCh
 SILLY_CHANNEL(unsigned, 1, cudaChannelFormatKindUnsigned) SILLY_CHANNEL(char, 1, cudaChannelFormatKindSigned)
 SILLY_CHANNEL(signed char, 1, cudaChannelFormatKindSigned) SILLY_CHANNEL(unsigned char, 1, cudaChannelFormatKindUnsigned)
 SILLY_CHANNEL(short, 1, cudaChannelFormatKindSigned) SILLY_CHANNEL(unsigned short, 1, cudaChannelFormatKindUnsigned)
+#define SILLY_CHANNELS(T, kind) SILLY_CHANNEL(T##1, 1, kind) SILLY_CHANNEL(T##2, 2, kind) \
+    SILLY_CHANNEL(T##3, 3, kind) SILLY_CHANNEL(T##4, 4, kind)
+SILLY_CHANNELS(char, cudaChannelFormatKindSigned) SILLY_CHANNELS(uchar, cudaChannelFormatKindUnsigned)
+SILLY_CHANNELS(short, cudaChannelFormatKindSigned) SILLY_CHANNELS(ushort, cudaChannelFormatKindUnsigned)
+SILLY_CHANNELS(int, cudaChannelFormatKindSigned) SILLY_CHANNELS(uint, cudaChannelFormatKindUnsigned)
+SILLY_CHANNELS(float, cudaChannelFormatKindFloat)
+#undef SILLY_CHANNELS
 #undef SILLY_CHANNEL
 
 typedef struct CUarray_st* cudaArray_t;

@@ -1305,6 +1305,10 @@ cudaError_t cudaDeviceGetAttribute(int* value, cudaDeviceAttr attr, int device) 
         case cudaDevAttrGpuOverlap: *value = p.deviceOverlap; break;
         case cudaDevAttrPageableMemoryAccess: *value = p.pageableMemoryAccess; break;
         case cudaDevAttrConcurrentManagedAccess: *value = p.concurrentManagedAccess; break;
+        case cudaDevAttrMemoryClockRate: *value = p.memoryClockRate; break;
+        case cudaDevAttrGlobalMemoryBusWidth: *value = p.memoryBusWidth; break;
+        case cudaDevAttrL2CacheSize: *value = p.l2CacheSize; break;
+        case cudaDevAttrMemoryPoolsSupported: *value = 1; break;
         default: return fail(cudaErrorInvalidValue);
     }
     return cudaSuccess;

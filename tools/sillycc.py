@@ -21,6 +21,7 @@ libclang when these bite.
 """
 import json
 import os
+import itertools
 import re
 import subprocess
 import sys
@@ -84,6 +85,11 @@ PRELUDE = "\n".join([
     "#define __shared__ threadgroup",
     "#define __restrict__",
     "#define __forceinline__ inline",
+    "#define __host__",  # qualifiers on methods of forwarded structs
+    "#define __device__",
+    "#define __inline__ inline",
+    "#define __saturatef(x) saturate(x)",
+    "#define NULL nullptr",
     "#define __syncthreads() threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device)",
     "#define __syncwarp(...) simdgroup_barrier(mem_flags::mem_threadgroup)",
     "#define warpSize 32",  # Apple GPU SIMD-group width
@@ -255,10 +261,12 @@ def device_code(body, needs_builtins):
 
 
 def take_device_fns(src):
-    """Strip __device__ helpers from host source; return (host, [fn dicts])."""
+    """Strip __device__ helpers from host source; return (host, [fn dicts]). Methods
+    inside structs/classes stay put: the struct itself is forwarded to Metal."""
+    in_type = [(st, st + len(t)) for _, t, st in file_types(src) if re.search(r"\b(?:struct|class|union)\b", t)]
     fns, host, i = [], "", 0
     while m := DEVFN.search(src, i):
-        if "__device__" not in m.group(2):
+        if "__device__" not in m.group(2) or any(a <= m.start() < b for a, b in in_type):
             host += src[i:m.end()]
             i = m.end()
             continue
@@ -344,17 +352,24 @@ def add_shared_args(body, helpers, where):
 
 def device_fn_msl(fn, needs_builtins):
     # Pointer params become template params so one helper works on device,
-    # threadgroup and constant memory; references are thread-local.
-    tparams, params = [], []
+    # threadgroup and constant memory. Metal can't deduce a reference's address
+    # space, so references get one overload per combination (capped).
+    tparams, params, refs = [], [], []
     for p in fn["params"]:
         t, n = parse_param(p)
         if "*" in t:
             tparams.append(f"typename __P{len(tparams)}")
             params.append(f"__P{len(tparams) - 1} {n}")
         elif "&" in t:
-            params.append(f"thread {t} {n}")
+            refs.append(len(params))
+            params.append((t, n))
         else:
             params.append(f"{t} {n}")
+    spaces = [("thread", "threadgroup", "device") + (("constant",) if re.match(r"\s*const\b", params[r][0]) else ())
+              for r in refs]
+    combos = list(itertools.product(*spaces))
+    if len(combos) > 81:
+        combos = [tuple("thread" for _ in refs)]
     body, pre = fn["body"], ""
     if fn["shared"]:
         names = [n for _, _, n, _ in template_params(fn.get("tmpl"))]
@@ -366,7 +381,14 @@ def device_fn_msl(fn, needs_builtins):
         params += BUILTIN_PARAMS
     tparams = ([fn["tmpl"]] if (fn.get("tmpl") or "").strip() else []) + tparams
     head = f"template <{', '.join(tparams)}> " if tparams else ""
-    return f"{pre}{head}{fn['ret']} {fn['name']}({', '.join(params)}) {device_code(body, needs_builtins)}\n"
+    code = device_code(body, needs_builtins)
+    out = pre
+    for combo in combos:
+        ps = list(params)
+        for r, sp in zip(refs, combo):
+            ps[r] = f"{sp} {ps[r][0]} {ps[r][1]}"
+        out += f"{head}{fn['ret']} {fn['name']}({', '.join(ps)}) {code}\n"
+    return out
 
 
 def builtin_users(fns):
@@ -480,6 +502,11 @@ def kernel_msl(name, params, body, consts, helpers, tdecls=""):
     body, kinds = rewrite_textures(body, params)
     args = [kernel_param(i, t, n, kinds) for i, (t, n) in enumerate(params)]
     prologue = ""
+    for i, (t, n) in enumerate(params):  # CUDA params are mutable locals; Metal's are constant refs
+        if "*" not in t and t not in TEXTURE_TYPES + SURFACE_TYPES and \
+                re.search(rf"(?:\b{n}\s*(?:[-+*/%&|^]|<<|>>)?=(?!=)|\b{n}\s*(?:\+\+|--)|(?:\+\+|--)\s*{n}\b)", body):
+            args[i] = args[i].replace(f"& {n} [[", f"& __arg_{n} [[")
+            prologue += f"{t} {n} = __arg_{n};\n"
     for j, (t, n, dims) in enumerate(consts):
         idx = len(params) + j
         if dims:  # MSL can't put [[buffer]] on an array reference: pass a pointer, view it as the array.
@@ -487,6 +514,8 @@ def kernel_msl(name, params, body, consts, helpers, tdecls=""):
             prologue += f"constant {t} (&{n}){dims} = *(constant {t} (*){dims})__c_{n};\n"
         else:
             args.append(f"constant {t}& {n} [[buffer({idx})]]")
+    if "__silly_smem" in body and not EXTERN_SHARED.search(body):  # from the SharedMemory<T>() idiom
+        body = "{ extern __shared__ int __silly_smem[];" + body[1:]
     ext = EXTERN_SHARED.findall(body)
     if len(ext) > 1:
         die(f"kernel '{name}': only one extern __shared__ array supported")
@@ -560,18 +589,189 @@ def rewrite_io(body, fmts, where, fn, line):
     return body
 
 
+COMMENT_OR_LIT = re.compile(r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|//[^\n]*|/\*.*?\*/', re.S)
+
+
+def strip_comments(src):
+    """Comments become spaces (newlines kept), so parameter lists and declarations
+    with comments inside them parse like any other."""
+    return COMMENT_OR_LIT.sub(lambda m: m.group(0) if m.group(0)[0] in "\"'" else same_lines(m.group(0), " "), src)
+
+
+IF_LINE = re.compile(r"[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b(.*)")
+
+
+def resolve_if01(src):
+    """Drop the dead branch of `#if 0` / `#if 1` blocks (other conditionals are left
+    to the compilers): samples keep alternative versions of device code this way."""
+    out, stack = [], []  # stack: None (unknown condition) or [keeping now, branch taken yet]
+    for line in src.split("\n"):
+        m = IF_LINE.match(line)
+        live = all(st is None or st[0] for st in stack)
+        if m and m.group(1) == "if" and m.group(2).strip() in ("0", "1"):
+            take = m.group(2).strip() == "1"
+            stack.append([take, take])
+            out.append("")
+            continue
+        if m and m.group(1) in ("if", "ifdef", "ifndef"):
+            stack.append(None)
+        elif m and stack and stack[-1] is not None:
+            st = stack[-1]
+            if m.group(1) == "endif":
+                stack.pop()
+            elif m.group(1) == "else":
+                st[0], st[1] = not st[1], True
+            else:  # #elif after a literal #if: keep only if nothing was taken yet (condition left as is: rare)
+                st[0], st[1] = not st[1], True
+            out.append("")
+            continue
+        elif m and m.group(1) == "endif" and stack:
+            stack.pop()
+        out.append(line if live else "")
+    return "\n".join(out)
+
+
+TYPE_START = re.compile(r"^[ \t]*(?:template\s*<[^;{}]*>\s*)?(?:typedef\b|using\s+\w+\s*=|(?:struct|class|union|enum)\b)", re.M)
+FIELD_PTR = re.compile(r"((?:^|[{;])[ \t]*)((?:const\s+)?(?!return\b)[A-Za-z_][\w:]*(?:<[^;()]*>)?\s*\*)", re.M)
+
+
+def file_types(src):
+    """File-scope typedefs, usings, structs, classes, unions and enums, in source
+    order: [(names they declare, text, start offset)]."""
+    depth, d = [], 0  # depth[i]: brace/paren depth before src[i]
+    for i, c in code_chars(src):
+        depth += [d] * (i + 1 - len(depth))  # also covers skipped literal characters
+        d += (c in "{(") - (c in "})")
+    depth += [d] * (len(src) + 1 - len(depth))
+    out = []
+    for m in TYPE_START.finditer(src):
+        if depth[m.start()]:
+            continue
+        j, d = m.start(), 0
+        for j, c in code_chars(src, m.start()):  # to the ';' that ends it at depth 0
+            d += (c in "{(") - (c in "})")
+            if c == ";" and d == 0:
+                break
+        else:
+            continue
+        text = src[m.start():j + 1]
+        head = re.sub(r"\{.*\}", "{}", re.sub(r"^\s*template\s*<[^;{}]*>", "", text), flags=re.S)  # names: outside braces
+        if re.match(r"\s*(?:template\s*<[^;{}]*>\s*)?(?:struct|class|union|enum)\b[^{]*;", text):
+            continue  # forward declaration
+        names = set(re.findall(r"(?:struct|class|union|enum(?:\s+class)?)\s+(\w+)", head))
+        names |= set(re.findall(r"using\s+(\w+)\s*=", head))
+        if head.lstrip().startswith("typedef"):
+            names |= set(re.findall(r"(\w+)\s*(?:\[[^\]]*\]\s*)*[;,]", head))
+            names |= set(re.findall(r"\(\s*\*\s*(\w+)\s*\)", head))
+        if names:
+            out.append((names, text, m.start()))
+    return out
+
+
+METHOD = re.compile(r"(?<![\w:~])(\w+|operator\s*(?:\(\s*\)|[^\s(]+))\s*\(")
+
+
+def address_space_methods(text):
+    """CUDA methods work on objects anywhere; a Metal method's `this` has one address
+    space. Each method body inside the struct gets device and threadgroup copies (and
+    constant for const methods) next to the default thread one."""
+    b0 = text.find("{")
+    if b0 < 0:
+        return text
+    name = re.search(r"(?:struct|class|union)\s+(\w+)", text[:b0])
+    out, i, depth = text[:b0 + 1], b0 + 1, 0
+    while i < len(text):
+        m = METHOD.search(text, i)
+        if not m:
+            break
+        # depth relative to the struct body for the text we skip over
+        for _, c in code_chars(text[i:m.start()]):
+            depth += (c in "{") - (c in "}")
+        out += text[i:m.start()]
+        i = m.start()
+        if depth != 0 or m.group(1) in ("if", "for", "while", "switch", "return", "sizeof"):
+            out += text[i:m.end()]
+            i = m.end()
+            continue
+        if name and m.group(1) in (name.group(1), "~" + name.group(1)):  # constructor: skip it whole
+            pend = match(text, m.end() - 1, "(", ")")
+            semi, brace = text.find(";", pend), text.find("{", pend)
+            end = semi + 1 if brace < 0 or 0 <= semi < brace else match(text, brace, "{", "}")
+            out += text[i:end]
+            i = end
+            continue
+        pend = match(text, m.end() - 1, "(", ")")
+        tail = re.match(r"\s*(const\b)?\s*(?:noexcept\s*)?\{", text[pend:])
+        if not tail:  # a declaration or a member initializer, not a method body
+            out += text[i:pend]
+            i = pend
+            continue
+        bstart = pend + tail.end() - 1
+        bend = match(text, bstart, "{", "}")
+        # the method's return type and qualifiers: from the end of the previous member
+        start = max(out.rfind(";"), out.rfind("}"), out.rfind("{"), out.rfind(":") if out.rstrip().endswith(":") else -1) + 1
+        decl = out[start:] + text[i:pend]
+        if re.search(r"\bstatic\b", decl):
+            out += text[i:bend]
+        else:
+            const = " const" if tail.group(1) else ""
+            body = text[pend:bend]
+            body_nc = body[len(tail.group(0)) - 1:] if tail.group(1) else body.lstrip()
+            copies = [f"{text[i:pend]}{const} {sp} {body_nc}" for sp in ("device", "threadgroup")]
+            if const:
+                copies.append(f"{text[i:pend]} const constant {body_nc}")
+            out += text[i:bend] + "".join(f"\n{decl[:len(decl) - (pend - i)].strip()} {c}" for c in copies)
+        i = bend
+    return out + text[i:]
+
+
+def device_types(src, device_text):
+    """MSL for the file-scope types device code uses (directly or through other
+    such types). Data-member and typedef'd pointers get the device address space."""
+    decls, used, chosen = file_types(src), device_text, set()
+    changed = True
+    while changed:
+        changed = False
+        for k, (names, text, _) in enumerate(decls):
+            if k not in chosen and any(re.search(rf"\b{n}\b", used) for n in names):
+                chosen.add(k)
+                used += "\n" + text
+                changed = True
+    msl = ""
+    for k in sorted(chosen):
+        text = decls[k][1]
+        text = re.sub(r"^(\s*typedef\s+)((?:const\s+)?[\w:]+\s*\*)", r"\1device \2", text)
+        if True:  # pointer data members (lines without a '(' are not methods)
+            text = "\n".join(FIELD_PTR.sub(r"\1device \2", ln) if "(" not in ln and "device" not in ln else ln
+                             for ln in text.split("\n"))
+        if re.match(r"\s*(?:template\s*<[^;{}]*>\s*)?(?:typedef\s+)?(?:struct|class|union)\b", text):
+            text = address_space_methods(text)
+        msl += text + "\n"
+    return msl
+
+
+INCLUDE_DIRS = []  # -I directories (set by sillynvcc): their headers' device code is translated too
+ANY_INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*(?:"([^"]+)"|<([^>]+)>)[^\n]*$', re.M)
+
+
+def find_header(name, path, quoted):
+    dirs = ([os.path.dirname(os.path.abspath(path))] if quoted else []) + INCLUDE_DIRS
+    return next((os.path.join(d, name) for d in dirs if os.path.isfile(os.path.join(d, name))), None)
+
+
 def inline_kernel_headers(src, path, seen=None):
-    """Splice in quoted #includes that define kernels, so they get translated.
-    #line markers keep compiler messages pointing at the right file and line."""
+    """Splice in #includes (next to the source, or in -I directories) that define
+    kernels or device functions, so they get translated. #line markers keep
+    compiler messages pointing at the right file and line."""
     seen = seen if seen is not None else {os.path.abspath(path)}
 
     def splice(m):
-        inc = os.path.join(os.path.dirname(os.path.abspath(path)), m.group(1))
-        if not os.path.isfile(inc):
+        inc = find_header(m.group(1) or m.group(2), path, m.group(1) is not None)
+        if not inc:
             return m.group(0)
         with open(inc) as f:
             text = f.read()
-        if "__global__" not in text:
+        if "__global__" not in text and "__device__" not in text:
             return m.group(0)
         full = os.path.abspath(inc)
         if full in seen:  # include once
@@ -581,7 +781,7 @@ def inline_kernel_headers(src, path, seen=None):
         after = src.count("\n", 0, m.start()) + 2
         return f"#line 1 {json.dumps(full)}\n{text}\n#line {after} {json.dumps(os.path.abspath(path))}"
 
-    return INCLUDE.sub(splice, src)
+    return ANY_INCLUDE.sub(splice, src)
 
 
 def local_header_defines(src, path, seen=None):
@@ -633,7 +833,10 @@ def instantiate(tparams, args_text, name):
 def translate(src, path="input.cu", info=None):
     """Return (host C++ source, {kernel name: MSL source}). `info`, if given, gets
     each kernel's (params, used __constant__ symbols) and the printf formats."""
-    src = inline_kernel_headers(src, path)
+    src = resolve_if01(strip_comments(inline_kernel_headers(src, path)))
+    # The SharedMemory<T>() idiom (a struct wrapping extern __shared__, which Metal can't
+    # declare in a method) becomes the kernel's own dynamic shared array.
+    src = re.sub(r"\bSharedMemory\s*<([^<>]+)>\s*\(\s*\)", r"((threadgroup \1*)__silly_smem)", src)
     consts = [(" ".join(t.split()), n, d) for t, n, d in CONSTANT.findall(src)]
     src, helpers = take_device_fns(src)
     fmts = {}  # printf/assert format id -> string
@@ -648,9 +851,19 @@ def translate(src, path="input.cu", info=None):
         if any(uses(f["body"], n) for _, n, _ in consts):
             die(f"__device__ '{f['orig']}': __constant__ inside helpers unsupported, use it in the kernel")
     needs = builtin_users(helpers)
+    device_text = "\n".join(f"{f['ret']} {' '.join(f['params'])} {f['body']}" for f in helpers)
+    for m in KERNEL.finditer(src):
+        pend = match(src, m.end() - 1, "(", ")")
+        if src[pend:].lstrip().startswith("{"):
+            bstart = src.index("{", pend)
+            device_text += "\n" + src[m.end():match(src, bstart, "{", "}")]
     shared_msl = "".join(m + "\n" for m in local_header_defines(src, path) + DEFINE.findall(src))
+    if re.search(r"#\s*include\s*[<\"]math_constants\.h[>\"]", src):  # device code uses its constants too
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "include", "math_constants.h")) as f:
+            shared_msl = "".join(m + "\n" for m in DEFINE.findall(f.read())) + shared_msl
     shared_msl += "".join(m + "\n" for m in NS_LINE.findall(src))
     shared_msl += "".join(f"constant constexpr {t} {n} = {v};\n" for t, n, v in FILE_CONST.findall(src))
+    shared_msl += device_types(src, device_text)
     helpers_msl = shared_msl + "".join(device_fn_msl(f, needs) for f in helpers)
 
     # Template kernels: one Metal kernel per distinct set of args the host launches with.

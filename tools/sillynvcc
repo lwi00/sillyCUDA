@@ -156,6 +156,9 @@ def main():
         with open(o["out"] or os.path.splitext(os.path.basename(src))[0] + ".fatbin", "w") as f:
             f.write(mod)
         return
+    fl = o["flags"]  # -I dirs: device code in headers found there gets translated too
+    sillycc.INCLUDE_DIRS = [fl[i + 1] for i in range(len(fl) - 1) if fl[i] == "-I"] + \
+                           [f[2:] for f in fl if f.startswith("-I") and len(f) > 2]
     cxx = os.environ.get("CXX", "clang++")
     base = ["-std=c++17", "-I", INCLUDE, "-D__CUDACC__", "-D__NVCC__"]
     if any(f.startswith("-std=") for f in o["flags"]):

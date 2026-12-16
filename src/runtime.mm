@@ -14,6 +14,9 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <mach/mach_vm.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -42,7 +45,20 @@ struct CUstream_st {
     bool blocking = true;
 };
 
+// An interprocess event's state, in shared memory every process using it maps.
+// Records anywhere bump `recorded`; their completion raises `completed` to their number.
+struct IpcEventPage {
+    std::atomic<uint64_t> recorded, completed;
+};
+
+// Waits on interprocess events poll the shared page: the record may be in another process.
+// ponytail: 20 µs polling; a cross-process wakeup (kqueue on a pipe) if it ever matters.
+static void ipcWait(IpcEventPage* page, uint64_t target) {
+    while (page->completed.load() < target) usleep(20);
+}
+
 struct CUevent_st {
+    IpcEventPage* ipc = nullptr;               // set for cudaEventInterprocess events
     id<MTLSharedEvent> ev;                     // stream's event and value at record time
     uint64_t value = 0;
     id<MTLCommandBuffer> cb;
@@ -60,6 +76,7 @@ static CUstream_st* legacy;                    // stream 0
 static std::vector<CUstream_st*> streams;      // live streams, legacy first
 static std::map<uintptr_t, id<MTLBuffer>> buffers;  // cudaMalloc base -> buffer
 static cudaError_t lastError = cudaSuccess;
+static cudaError_t stickyError = cudaSuccess;      // from GPU work: every sync reports it
 static std::atomic<int> asyncError{cudaSuccess};    // set by command buffer completion
 
 static double hostMs() {
@@ -273,8 +290,8 @@ static void drainDeviceOutput() {
 static cudaError_t collectAsyncError() {
     drainDeviceOutput();
     int e = asyncError.exchange(cudaSuccess);
-    if (e != cudaSuccess) lastError = (cudaError_t)e;
-    return lastError;
+    if (e != cudaSuccess) lastError = stickyError = (cudaError_t)e;
+    return stickyError;  // not lastError: a failed synchronous call earlier is not a sync's business
 }
 
 // ---- memory ----
@@ -361,10 +378,66 @@ static id<MTLBuffer> resolve(const void* ptr, NSUInteger* offset) {
     return b ? b : wrapHost(ptr, offset);
 }
 
+// ---- shareable memory ----
+// cudaMalloc memory and interprocess events live in named POSIX shared memory, so
+// IPC handles can name them to other processes (macOS has no anonymous shareable
+// memory to pass instead). ponytail: names of a process that crashes stay until
+// reboot; cudaFree, cudaEventDestroy and normal exit unlink them.
+static std::map<uintptr_t, std::string> shmNames;   // mapping we created -> its name
+static std::map<uintptr_t, size_t> ipcOpened;       // cudaIpcOpenMemHandle mappings
+
+static std::string shmName(char kind) {
+    static std::atomic<unsigned> seq{0};
+    char n[32];  // macOS allows 31 characters
+    snprintf(n, sizeof n, "/silly%c.%d.%u", kind, getpid(), ++seq);
+    return n;
+}
+
+static void* shmMap(const std::string& name, size_t size, bool create) {
+    int fd = shm_open(name.c_str(), O_RDWR | (create ? O_CREAT | O_EXCL : 0), 0600);
+    if (fd < 0) return nullptr;
+    void* p = !create || ftruncate(fd, size) == 0 ? mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
+                                                  : MAP_FAILED;
+    close(fd);
+    if (p != MAP_FAILED) return p;
+    if (create) shm_unlink(name.c_str());
+    return nullptr;
+}
+
+static void* shmCreate(size_t size, char kind) {
+    static bool cleanup = (atexit([] { for (auto& n : shmNames) shm_unlink(n.second.c_str()); }), true);
+    (void)cleanup;
+    std::string name = shmName(kind);
+    void* p = shmMap(name, size, true);
+    if (p) shmNames[(uintptr_t)p] = name;
+    return p;
+}
+
+static void shmUnlink(void* p) {
+    auto it = shmNames.find((uintptr_t)p);
+    if (it == shmNames.end()) return;
+    shm_unlink(it->second.c_str());
+    shmNames.erase(it);
+}
+
+static id<MTLBuffer> wrapMapping(void* p, size_t len) {
+    return [dev newBufferWithBytesNoCopy:p length:len options:MTLResourceStorageModeShared
+                             deallocator:^(void* q, NSUInteger n) { munmap(q, n); }];
+}
+
 cudaError_t cudaMalloc(void** ptr, size_t size) {
     LOCK;
     if (!init()) return fail(cudaErrorNoDevice);
-    id<MTLBuffer> b = [dev newBufferWithLength:(size ? size : 1) options:MTLResourceStorageModeShared];
+    size_t len = (std::max<size_t>(size, 1) + vm_page_size - 1) & ~(size_t)(vm_page_size - 1);
+    id<MTLBuffer> b = nil;
+    if (void* p = shmCreate(len, 'm')) {
+        b = wrapMapping(p, len);
+        if (!b) {
+            shmUnlink(p);
+            munmap(p, len);
+        }
+    }
+    if (!b) b = [dev newBufferWithLength:len options:MTLResourceStorageModeShared];  // works, can't be shared
     if (!b) return fail(cudaErrorMemoryAllocation);
     *ptr = b.contents;
     buffers[(uintptr_t)*ptr] = b;
@@ -375,7 +448,57 @@ cudaError_t cudaMalloc(void** ptr, size_t size) {
 cudaError_t cudaFree(void* ptr) {
     LOCK;
     if (!ptr) return cudaSuccess;
+    if (ipcOpened.count((uintptr_t)ptr)) return fail(cudaErrorInvalidValue);  // cudaIpcCloseMemHandle's job
+    shmUnlink(ptr);
     return buffers.erase((uintptr_t)ptr) ? cudaSuccess : fail(cudaErrorInvalidValue);
+}
+
+struct IpcMem {
+    char name[32];
+    uint64_t size;
+};
+static_assert(sizeof(IpcMem) <= sizeof(cudaIpcMemHandle_t), "handle layout");
+
+cudaError_t cudaIpcGetMemHandle(cudaIpcMemHandle_t* handle, void* ptr) {
+    LOCK;
+    if (!handle) return fail(cudaErrorInvalidValue);
+    auto b = buffers.find((uintptr_t)ptr);
+    auto n = shmNames.find((uintptr_t)ptr);
+    if (b == buffers.end()) return fail(cudaErrorInvalidValue);  // takes the cudaMalloc base pointer
+    if (n == shmNames.end()) return fail(cudaErrorNotSupported);  // fell back to unshared memory
+    IpcMem m = {};
+    snprintf(m.name, sizeof m.name, "%s", n->second.c_str());
+    m.size = b->second.length;
+    memset(handle, 0, sizeof *handle);
+    memcpy(handle->reserved, &m, sizeof m);
+    return cudaSuccess;
+}
+
+cudaError_t cudaIpcOpenMemHandle(void** ptr, cudaIpcMemHandle_t handle, unsigned) {
+    LOCK;
+    if (!ptr) return fail(cudaErrorInvalidValue);
+    if (!init()) return fail(cudaErrorNoDevice);
+    IpcMem m;
+    memcpy(&m, handle.reserved, sizeof m);
+    m.name[sizeof m.name - 1] = 0;
+    void* p = m.size ? shmMap(m.name, m.size, false) : nullptr;
+    if (!p) return fail(cudaErrorMapBufferObjectFailed);  // freed, or not a handle
+    id<MTLBuffer> b = wrapMapping(p, m.size);
+    if (!b) {
+        munmap(p, m.size);
+        return fail(cudaErrorMapBufferObjectFailed);
+    }
+    buffers[(uintptr_t)p] = b;
+    ipcOpened[(uintptr_t)p] = m.size;
+    *ptr = p;
+    return cudaSuccess;
+}
+
+cudaError_t cudaIpcCloseMemHandle(void* ptr) {
+    LOCK;
+    if (!ipcOpened.erase((uintptr_t)ptr)) return fail(cudaErrorInvalidValue);
+    buffers.erase((uintptr_t)ptr);  // unmapped once in-flight work using it is done
+    return cudaSuccess;
 }
 
 static cudaError_t copy(void* dst, const void* src, size_t n, cudaStream_t st, bool sync) {
@@ -788,7 +911,13 @@ cudaError_t cudaDeviceReset() {
     LOCK;
     buffers.clear();
     hostWraps.clear();
-    lastError = cudaSuccess;
+    for (auto it = shmNames.begin(); it != shmNames.end();) {  // the freed allocations' names
+        if (it->second.compare(0, 7, "/sillym")) { ++it; continue; }
+        shm_unlink(it->second.c_str());
+        it = shmNames.erase(it);
+    }
+    ipcOpened.clear();
+    lastError = stickyError = cudaSuccess;
     asyncError.store(cudaSuccess);
     return cudaSuccess;
 }
@@ -837,8 +966,22 @@ cudaError_t cudaStreamWaitEvent(cudaStream_t st, cudaEvent_t e, unsigned) {
     LOCK;
     if (!init()) return fail(cudaErrorNoDevice);
     if (!e) return fail(cudaErrorInvalidResourceHandle);
-    if (!e->ev) return cudaSuccess;  // never recorded: nothing to wait for
     CUstream_st* s = S(st);
+    if (e->ipc) {  // gate the stream on a local event that a polling thread opens
+        IpcEventPage* page = e->ipc;
+        uint64_t target = page->recorded.load();
+        if (page->completed.load() >= target) return cudaSuccess;
+        id<MTLSharedEvent> gate = [dev newSharedEvent];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            ipcWait(page, target);
+            gate.signaledValue = 1;
+        });
+        ensureOpen(s);
+        endCompute(s);
+        [s->open encodeWaitForEvent:gate value:1];
+        return cudaSuccess;
+    }
+    if (!e->ev) return cudaSuccess;  // never recorded: nothing to wait for
     ensureOpen(s);
     endCompute(s);
     [s->open encodeWaitForEvent:e->ev value:e->value];
@@ -893,6 +1036,40 @@ cudaError_t cudaEventCreate(cudaEvent_t* e) {
     return cudaSuccess;
 }
 
+cudaError_t cudaEventCreateWithFlags(cudaEvent_t* e, unsigned flags) {
+    if (!e) return fail(cudaErrorInvalidValue);
+    if (!(flags & cudaEventInterprocess)) return cudaEventCreate(e);
+    LOCK;
+    void* page = shmCreate(sizeof(IpcEventPage), 'e');  // zero-filled: nothing recorded
+    if (!page) return fail(cudaErrorMemoryAllocation);
+    *e = new CUevent_st;
+    (*e)->ipc = (IpcEventPage*)page;
+    return cudaSuccess;
+}
+
+cudaError_t cudaIpcGetEventHandle(cudaIpcEventHandle_t* handle, cudaEvent_t e) {
+    LOCK;
+    if (!handle || !e) return fail(cudaErrorInvalidResourceHandle);
+    auto n = shmNames.find((uintptr_t)e->ipc);
+    if (!e->ipc || n == shmNames.end()) return fail(cudaErrorInvalidResourceHandle);  // not ours, or not IPC
+    memset(handle, 0, sizeof *handle);
+    snprintf(handle->reserved, sizeof handle->reserved, "%s", n->second.c_str());
+    return cudaSuccess;
+}
+
+cudaError_t cudaIpcOpenEventHandle(cudaEvent_t* e, cudaIpcEventHandle_t handle) {
+    if (!e) return fail(cudaErrorInvalidValue);
+    char name[sizeof handle.reserved];
+    memcpy(name, handle.reserved, sizeof name);
+    name[sizeof name - 1] = 0;
+    void* page = shmMap(name, sizeof(IpcEventPage), false);
+    if (!page) return fail(cudaErrorInvalidResourceHandle);
+    *e = new CUevent_st;
+    (*e)->ipc = (IpcEventPage*)page;
+    return cudaSuccess;
+}
+
+
 // Records a marker: the event completes when all prior work on the stream does.
 cudaError_t cudaEventRecord(cudaEvent_t e, cudaStream_t st) {
     LOCK;
@@ -903,8 +1080,14 @@ cudaError_t cudaEventRecord(cudaEvent_t e, cudaStream_t st) {
     ensureOpen(s);  // even an empty buffer completes in order, which is all a marker needs
     unsigned gen = ++e->gen;
     e->ms.store(0);
+    IpcEventPage* page = e->ipc;
+    uint64_t seq = page ? ++page->recorded : 0;
     [s->open addCompletedHandler:^(id<MTLCommandBuffer>) {
         if (e->gen.load() == gen) e->ms.store(hostMs());
+        if (page) {  // raise `completed` to seq; records from elsewhere may finish out of order
+            uint64_t c = page->completed.load();
+            while (c < seq && !page->completed.compare_exchange_weak(c, seq)) {}
+        }
     }];
     submit(s);
     e->ev = s->done;
@@ -915,21 +1098,28 @@ cudaError_t cudaEventRecord(cudaEvent_t e, cudaStream_t st) {
 
 static bool eventDone(cudaEvent_t e) { return !e->ev || e->ev.signaledValue >= e->value; }
 
-cudaError_t cudaEventSynchronize(cudaEvent_t e) {
+// This process's last record of e.
+static void syncLocal(cudaEvent_t e) {
     Wait w;
     {
         LOCK;
-        if (!e) return fail(cudaErrorInvalidResourceHandle);
         w = {e->ev, e->value, e->cb};
     }
     waitFor(w);
     while (w.cb && e->ms.load() == 0) {}  // completion handler stamps the time right after
+}
+
+cudaError_t cudaEventSynchronize(cudaEvent_t e) {
+    if (!e) return fail(cudaErrorInvalidResourceHandle);
+    if (e->ipc) ipcWait(e->ipc, e->ipc->recorded.load());
+    syncLocal(e);
     return cudaSuccess;
 }
 
 cudaError_t cudaEventQuery(cudaEvent_t e) {
     LOCK;
     if (!e) return fail(cudaErrorInvalidResourceHandle);
+    if (e->ipc && e->ipc->completed.load() < e->ipc->recorded.load()) return cudaErrorNotReady;
     return eventDone(e) ? cudaSuccess : cudaErrorNotReady;
 }
 
@@ -945,7 +1135,12 @@ cudaError_t cudaEventElapsedTime(float* ms, cudaEvent_t start, cudaEvent_t end) 
 
 cudaError_t cudaEventDestroy(cudaEvent_t e) {
     if (!e) return cudaErrorInvalidResourceHandle;
-    cudaEventSynchronize(e);  // its completion handler still points at it
+    syncLocal(e);  // its completion handlers still point at it (not at other processes' records)
+    if (e->ipc) {
+        LOCK;
+        shmUnlink(e->ipc);  // the creator's; opened copies only drop their mapping...
+        // ponytail: ...which stays mapped (one page): a gate thread may still be polling it.
+    }
     delete e;
     return cudaSuccess;
 }
@@ -958,7 +1153,7 @@ const char* cudaGetErrorName(cudaError_t e) {
         NAME(cudaSuccess) NAME(cudaErrorInvalidValue) NAME(cudaErrorMemoryAllocation)
         NAME(cudaErrorInvalidConfiguration) NAME(cudaErrorNoDevice) NAME(cudaErrorInvalidDevice)
         NAME(cudaErrorInvalidKernelImage) NAME(cudaErrorInvalidResourceHandle) NAME(cudaErrorNotReady)
-        NAME(cudaErrorLaunchFailure) NAME(cudaErrorAssert) NAME(cudaErrorNotSupported)
+        NAME(cudaErrorLaunchFailure) NAME(cudaErrorAssert) NAME(cudaErrorNotSupported) NAME(cudaErrorMapBufferObjectFailed)
         NAME(cudaErrorInvalidGraphicsContext) NAME(cudaErrorAlreadyMapped) NAME(cudaErrorNotMapped)
         NAME(cudaErrorCooperativeLaunchTooLarge) NAME(cudaErrorInvalidDeviceFunction)
 #undef NAME
@@ -981,6 +1176,7 @@ const char* cudaGetErrorString(cudaError_t e) {
         case cudaErrorAssert: return "device-side assert triggered";
         case cudaErrorInvalidDeviceFunction: return "invalid device function";
         case cudaErrorNotSupported: return "operation not supported";
+        case cudaErrorMapBufferObjectFailed: return "mapping of buffer object failed";
         case cudaErrorInvalidGraphicsContext: return "invalid OpenGL or DirectX context";
         case cudaErrorAlreadyMapped: return "resource already mapped";
         case cudaErrorNotMapped: return "resource not mapped";

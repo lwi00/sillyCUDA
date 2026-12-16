@@ -9,7 +9,8 @@ Supported on the device side: __device__ helpers, static and extern __shared__
 memory, __syncthreads/__syncwarp, warp shuffles, int/uint/float atomics,
 __constant__ symbols (cudaMemcpyToSymbol), common float math intrinsics.
 
-ponytail: brace/regex matching, not a real C++ parser. No templates, no
+ponytail: brace/regex matching, not a real C++ parser. Template kernels need
+explicit <args> at launch; no
 __constant__ inside __device__ helpers, no forward-declared kernels, one
 extern __shared__ array per kernel. Swap in libclang when these bite.
 """
@@ -36,6 +37,11 @@ def _atomics():
                 out.append(f"inline {t} atomic{fn}({p}, {t} v) "
                            f"{{ return atomic_fetch_{fn.lower()}_explicit({a}, v, {relaxed}); }}")
             out.append(f"inline {t} atomicExch({p}, {t} v) {{ return atomic_exchange_explicit({a}, v, {relaxed}); }}")
+            if t == "uint":  # wrapping counters: CAS until our update lands
+                for fn, nv in (("Inc", "o >= v ? 0u : o + 1"), ("Dec", "(o == 0 || o > v) ? v : o - 1")):
+                    out.append(f"inline uint atomic{fn}({p}, uint v) {{ uint o = atomic_load_explicit({a}, {relaxed}); "
+                               f"while (!atomic_compare_exchange_weak_explicit({a}, &o, {nv}, {relaxed}, {relaxed})) {{}} "
+                               f"return o; }}")
             # CUDA's CAS is strong; retry the weak one until it fails for real.
             out.append(f"inline {t} atomicCAS({p}, {t} cmp, {t} v) {{ {t} e = cmp; "
                        f"while (!atomic_compare_exchange_weak_explicit({a}, &e, v, {relaxed}, {relaxed}) && e == cmp) {{}} "
@@ -47,6 +53,9 @@ def _atomics():
                f"threadgroup atomic_uint* a = (threadgroup atomic_uint*)p; uint o = atomic_load_explicit(a, {relaxed}); "
                f"while (!atomic_compare_exchange_weak_explicit(a, &o, as_type<uint>(as_type<float>(o) + v), {relaxed}, {relaxed})) {{}} "
                f"return as_type<float>(o); }}")
+    # One GPU, one address space: system- and block-scoped atomics are the plain ones.
+    for fn in ("Add", "Sub", "Max", "Min", "And", "Or", "Xor", "Exch", "CAS", "Inc", "Dec"):
+        out += [f"#define atomic{fn}_system atomic{fn}", f"#define atomic{fn}_block atomic{fn}"]
     return "\n".join(out)
 
 
@@ -69,13 +78,34 @@ PRELUDE = "\n".join([
     "#define __shfl_down_sync(m, v, d) simd_shuffle_down(v, (ushort)(d))",
     "#define __shfl_up_sync(m, v, d) simd_shuffle_up(v, (ushort)(d))",
     "#define __shfl_xor_sync(m, v, d) simd_shuffle_xor(v, (ushort)(d))",
+    "#define __any_sync(m, p) simd_any(p)",
+    "#define __all_sync(m, p) simd_all(p)",
+    "#define __ballot_sync(m, p) ((uint)(ulong)simd_ballot(p))",
+    "#define __activemask() ((uint)(ulong)simd_active_threads_mask())",
+    "#define __popc(x) popcount((uint)(x))",
+    "#define __popcll(x) popcount((ulong)(x))",
+    "#define __clz(x) clz((int)(x))",
+    "#define __ffs(x) ((x) ? ctz((int)(x)) + 1 : 0)",
+    "#define __brev(x) reverse_bits((uint)(x))",
+    "#define __any(p) simd_any(p)",
+    "#define __all(p) simd_all(p)",
+    "#define __ballot(p) ((uint)(ulong)simd_ballot(p))",
+    # (T*)p keeps p's address space: MSL pointer types must name one.
+    "template <typename T, typename U> inline device T* __silly_cast(device U* p) { return (device T*)p; }",
+    "template <typename T, typename U> inline threadgroup T* __silly_cast(threadgroup U* p) { return (threadgroup T*)p; }",
+    "template <typename T, typename U> inline constant T* __silly_cast(constant U* p) { return (constant T*)p; }",
+    "template <typename T, typename U> inline thread T* __silly_cast(thread U* p) { return (thread T*)p; }",
     _atomics(),
     "",
 ])
 
 QUALS = r"(?:__host__|__device__|__forceinline__|__noinline__|inline|static)"
 DEVFN = re.compile(rf"((?:\b{QUALS}\s+)+)([\w\s*&:]*?)\b(\w+)\s*\(")
-KERNEL = re.compile(r"__global__\s+void\s+(\w+)\s*\(")
+LAUNCH_BOUNDS = r"__launch_bounds__\s*\([^)]*\)\s*"
+KERNEL = re.compile(r'(?:template\s*<([^<>]*)>\s*)?(?:(?:static|inline|extern\s+"C")\s+)*__global__\s+'
+                    rf'(?:(?:static|inline|{LAUNCH_BOUNDS})\s*)*void\s+(?:{LAUNCH_BOUNDS})?(\w+)\s*\(')
+LAUNCH = re.compile(r"(\w+)\s*(?:<([^<>]*)>)?\s*<<<")
+INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"[^\n]*$', re.M)
 CONSTANT = re.compile(r"__constant__\s+([\w\s]+?)\s+(\w+)\s*((?:\[[^\]]*\])*)\s*(?:=[^;]*)?;")
 EXTERN_SHARED = re.compile(r"extern\s+__shared__\s+(?:__align__\(\d+\)\s*)?([\w\s]+?)\s+(\w+)\s*\[\s*\]\s*;")
 # Host-file macros and file-scope scalar constants that device code may use (TILE, RADIUS, ...).
@@ -146,8 +176,49 @@ def add_builtin_args(body, fns):
     return body
 
 
+PTR_CAST = re.compile(r"(?<![\w\s])(\s*)\(\s*((?:(?:const|volatile|unsigned|signed|long|short)\s+)*\w+(?:\s+const)?)\s*\*\s*\)")
+
+
+def operand_end(s, i):
+    """End of the unary expression starting at s[i] (after a cast)."""
+    while i < len(s) and s[i] in " \t\n&*-!~+":
+        i += 1
+    if i < len(s) and s[i] == "(":
+        i = match(s, i, "(", ")")
+    else:
+        m = re.match(r"[\w.]+", s[i:])
+        if not m:
+            die(f"cannot parse pointer cast operand near '{s[i:i + 30]}'")
+        i += m.end()
+    while True:  # postfix: [..], (..), .x, ->x
+        j = i
+        while j < len(s) and s[j] in " \t":
+            j += 1
+        if j < len(s) and s[j] in "[(":
+            i = match(s, j, s[j], "]" if s[j] == "[" else ")")
+        elif s.startswith(".", j) or s.startswith("->", j):
+            m = re.match(r"(?:\.|->)\s*\w+", s[j:])
+            i = j + m.end()
+        else:
+            return i
+
+
+def rewrite_ptr_casts(body):
+    """(T*)x -> __silly_cast<T>(x), which keeps x's address space."""
+    i = 0
+    while m := PTR_CAST.search(body, i):
+        if re.search(r"\bsizeof\s*$", body[:m.start()]):
+            i = m.end()
+            continue
+        end = operand_end(body, m.end())
+        new = f"{m.group(1)}__silly_cast<{m.group(2)}>({body[m.end():end].strip()})"
+        body = body[:m.start()] + new + body[end:]
+        i = m.start() + len(new) - (end - m.end())
+    return body
+
+
 def device_code(body, needs_builtins):
-    return add_builtin_args(PTR_LOCAL.sub(r"\1auto ", body), needs_builtins)
+    return add_builtin_args(PTR_LOCAL.sub(r"\1auto ", rewrite_ptr_casts(body)), needs_builtins)
 
 
 def take_device_fns(src):
@@ -207,7 +278,7 @@ def builtin_users(fns):
     return need
 
 
-def kernel_msl(name, params, body, consts, helpers):
+def kernel_msl(name, params, body, consts, helpers, tdecls=""):
     args = [f"device {t} {n} [[buffer({i})]]" if "*" in t else f"constant {t}& {n} [[buffer({i})]]"
             for i, (t, n) in enumerate(params)]
     prologue = ""
@@ -226,12 +297,67 @@ def kernel_msl(name, params, body, consts, helpers):
         args.append(f"threadgroup {' '.join(t.split())}* {n} [[threadgroup(0)]]")
         body = EXTERN_SHARED.sub("", body)
     args += [f"uint3 {b} [[{a}]]" for b, a in zip(BUILTIN_NAMES, BUILTIN_ATTRS)]
-    body = "{\n" + prologue + device_code(body, builtin_users(helpers))[1:]
+    body = "{\n" + tdecls + prologue + device_code(body, builtin_users(helpers))[1:]
     return f"kernel void {name}({', '.join(args)}) {body}\n"
+
+
+def inline_kernel_headers(src, path, seen=None):
+    """Splice in quoted #includes that define kernels, so they get translated.
+    #line markers keep compiler messages pointing at the right file and line."""
+    seen = seen if seen is not None else {os.path.abspath(path)}
+
+    def splice(m):
+        inc = os.path.join(os.path.dirname(os.path.abspath(path)), m.group(1))
+        if not os.path.isfile(inc):
+            return m.group(0)
+        with open(inc) as f:
+            text = f.read()
+        if "__global__" not in text:
+            return m.group(0)
+        full = os.path.abspath(inc)
+        if full in seen:  # include once
+            return ""
+        seen.add(full)
+        text = inline_kernel_headers(text, full, seen)
+        after = src.count("\n", 0, m.start()) + 2
+        return f"#line 1 {json.dumps(full)}\n{text}\n#line {after} {json.dumps(os.path.abspath(path))}"
+
+    return INCLUDE.sub(splice, src)
+
+
+def template_params(text):
+    """'int BLOCK, typename T = float' -> [(kind, type, name, default)]."""
+    out = []
+    for p in split_top(text or ""):
+        p, _, default = p.partition("=")
+        p = p.strip()
+        if m := re.match(r"(?:typename|class)\s+(\w+)$", p):
+            out.append(("type", None, m.group(1), default.strip() or None))
+        else:
+            t, n = parse_param(p)
+            out.append(("value", t, n, default.strip() or None))
+    return out
+
+
+def instantiate(tparams, args_text, name):
+    """Bind template args: returns (prologue declaring them, {type param: arg})."""
+    args = split_top(args_text)
+    prologue, types = "", {}
+    for k, (kind, t, n, default) in enumerate(tparams):
+        a = args[k] if k < len(args) else default
+        if a is None:
+            die(f"kernel '{name}': missing template argument '{n}' (template args must be explicit)")
+        if kind == "type":
+            prologue += f"typedef {a} {n};\n"
+            types[n] = a
+        else:
+            prologue += f"constexpr {t} {n} = ({a});\n"
+    return prologue, types
 
 
 def translate(src, path="input.cu"):
     """Return (host C++ source, {kernel name: MSL source})."""
+    src = inline_kernel_headers(src, path)
     consts = [(" ".join(t.split()), n, d) for t, n, d in CONSTANT.findall(src)]
     src, helpers = take_device_fns(src)
     for f in helpers:
@@ -242,31 +368,52 @@ def translate(src, path="input.cu"):
     shared_msl += "".join(f"constant constexpr {t} {n} = {v};\n" for t, n, v in FILE_CONST.findall(src))
     helpers_msl = shared_msl + "".join(device_fn_msl(f, needs) for f in helpers)
 
-    kernels, msl, host, i = {}, {}, "", 0
+    # Template kernels: one Metal kernel per distinct set of args the host launches with.
+    instances = {}  # (name, args text) -> instance name
+    for m in LAUNCH.finditer(src):
+        if m.group(2) is not None:
+            key = (m.group(1), " ".join(m.group(2).split()))
+            instances.setdefault(key, f"{key[0]}__{sum(k[0] == key[0] for k in instances)}")
+
+    kernels, msl, host, i = {}, {}, "", 0  # kernels: launch name -> (params, used consts)
     while m := KERNEL.search(src, i):
-        name = m.group(1)
+        name = m.group(2)
         pend = match(src, m.end() - 1, "(", ")")
         if not src[pend:].lstrip().startswith("{"):
             die(f"kernel '{name}': forward declarations unsupported")
-        params = [parse_param(p) for p in split_top(src[m.end():pend - 1])]
+        raw_params = split_top(src[m.end():pend - 1])
         bstart = src.index("{", pend)
         bend = match(src, bstart, "{", "}")
         body = src[bstart:bend]
         used = [c for c in consts if uses(body, c[1])]
-        kernels[name] = (params, used)
-        msl[name] = PRELUDE + helpers_msl + kernel_msl(name, params, body, used, helpers)
-        # One-line C string (JSON escapes are valid C++ here) so line numbers survive.
-        decl = f'static silly_kernel {name} = {{{json.dumps(msl[name], ensure_ascii=False)}, "{name}", SILLY_LIB({name})}};'
-        host += src[i:m.start()] + same_lines(src[m.start():bend], decl)
+        if m.group(1) is None:
+            variants = [(name, "", {})]
+        else:
+            tparams = template_params(m.group(1))
+            variants = [(inst, *instantiate(tparams, args, name)) for (n, args), inst in instances.items() if n == name]
+        decls = []
+        for inst, tdecls, types in variants:
+            params = []
+            for p in raw_params:
+                for tn, ta in types.items():
+                    p = re.sub(rf"\b{tn}\b", ta, p)
+                params.append(parse_param(p))
+            kernels[inst] = (params, used)
+            msl[inst] = PRELUDE + helpers_msl + kernel_msl(inst, params, body, used, helpers, tdecls)
+            # One-line C string (JSON escapes are valid C++ here) so line numbers survive.
+            decls.append(f'static silly_kernel {inst} = {{{json.dumps(msl[inst], ensure_ascii=False)}, "{inst}", SILLY_LIB({inst})}};')
+        host += src[i:m.start()] + same_lines(src[m.start():bend], " ".join(decls))
         i = bend
     host += src[i:]
 
     out, i = "", 0
-    lpat = re.compile(r"(\w+)\s*<<<")
-    while m := lpat.search(host, i):
+    while m := LAUNCH.search(host, i):
         name = m.group(1)
+        if m.group(2) is not None:
+            name = instances.get((name, " ".join(m.group(2).split())), name)
         if name not in kernels:
-            die(f"launch of unknown kernel '{name}'")
+            die(f"launch of unknown kernel '{m.group(1)}'" + (" (template kernels need explicit <args>)"
+                                                            if any(k.startswith(name + "__") for k in kernels) else ""))
         cfg_end = host.index(">>>", m.end())
         cfg = split_top(host[m.end():cfg_end])  # grid, block[, shared bytes[, stream]]
         astart = host.index("(", cfg_end)

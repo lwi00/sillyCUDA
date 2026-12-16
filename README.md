@@ -43,9 +43,14 @@ Currently, the project is in the **initial development phase**.
 | Basic memory management (`malloc`, `memcpy`) | ✅ Planned |
 | Kernel launches | ✅ Planned |
 | Simple math operations | ✅ Planned |
+| Templated kernels (explicit `<args>` at launch) | ✅ Done |
+| Shared memory, atomics, warp shuffles and votes | ✅ Done |
+| Streams, events, host callbacks | ✅ Done |
 | Texture memory | ❌ Out of scope |
-| Advanced shared memory | ❌ Out of scope |
+| Cooperative groups, device `printf`, fp16 intrinsics | ❌ Not yet |
 | Highly optimized cuBLAS libraries | ❌ Out of scope |
+
+Of NVIDIA's 37 `cuda-samples` intro programs, 9 build and pass unmodified: vectorAdd, matrixMul, asyncAPI, simpleStreams, simpleCallback, simpleMultiCopy, simpleZeroCopy, simpleVoteIntrinsics, systemWideAtomics. simpleP2P is waived (needs 2 GPUs). The rest need textures, cooperative groups, the driver API (`cuda.h`), CUB, OpenGL, MPI or OpenMP.
 
 **Target Performance:** ~50% of native Metal execution speed.
 

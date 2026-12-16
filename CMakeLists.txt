@@ -19,7 +19,7 @@ function(sillycuda_add_executable name cu)
 endfunction()
 
 enable_testing()
-foreach(t vector_add saxpy matmul reduction tiled_matmul histogram softmax conv1d streams host_ptr threads)
+foreach(t vector_add saxpy matmul reduction tiled_matmul histogram softmax conv1d streams host_ptr threads templates)
   sillycuda_add_executable(${t} ${PROJECT_SOURCE_DIR}/tests/${t}.cu)
   add_test(NAME cuda_${t} COMMAND ${t})
 endforeach()

@@ -33,6 +33,8 @@ struct CUstream_st {
     id<MTLCommandBuffer> last;                 // last committed
     id<MTLSharedEvent> done;                   // reaches `signaled` when `last` completes
     uint64_t signaled = 0;
+    id<MTLSharedEvent> hostDone;               // signaled by the CPU after each host callback
+    uint64_t hostCalls = 0;
     std::map<CUstream_st*, uint64_t> waited;   // other streams' values already waited on
     unsigned batched = 0;
     bool blocking = true;
@@ -73,6 +75,7 @@ static CUstream_st* newStream(bool blocking) {
     CUstream_st* s = new CUstream_st;
     s->queue = [dev newCommandQueue];
     s->done = [dev newSharedEvent];
+    s->hostDone = [dev newSharedEvent];
     s->blocking = blocking;
     streams.push_back(s);
     return s;
@@ -461,6 +464,36 @@ cudaError_t cudaStreamDestroy(cudaStream_t st) {
     return cudaSuccess;
 }
 
+// The callback runs once the stream's earlier work completes; the stream's later
+// work waits on the CPU-signaled event, so it starts only after the callback returns.
+static cudaError_t enqueueHost(cudaStream_t st, void (^fn)(void)) {
+    LOCK;
+    if (!init()) return fail(cudaErrorNoDevice);
+    CUstream_st* s = S(st);
+    begin(s);
+    ensureOpen(s);
+    uint64_t v = ++s->hostCalls;
+    id<MTLSharedEvent> hostDone = s->hostDone;
+    [s->open addCompletedHandler:^(id<MTLCommandBuffer>) {
+        fn();
+        hostDone.signaledValue = v;
+    }];
+    submit(s);
+    ensureOpen(s);
+    [s->open encodeWaitForEvent:hostDone value:v];
+    return cudaSuccess;
+}
+
+cudaError_t cudaLaunchHostFunc(cudaStream_t s, cudaHostFn_t fn, void* userData) {
+    if (!fn) return cudaErrorInvalidValue;
+    return enqueueHost(s, ^{ fn(userData); });
+}
+
+cudaError_t cudaStreamAddCallback(cudaStream_t s, cudaStreamCallback_t cb, void* userData, unsigned) {
+    if (!cb) return cudaErrorInvalidValue;
+    return enqueueHost(s, ^{ cb(s, cudaSuccess, userData); });
+}
+
 // ---- events ----
 
 cudaError_t cudaEventCreate(cudaEvent_t* e) {
@@ -511,7 +544,9 @@ cudaError_t cudaEventQuery(cudaEvent_t e) {
 cudaError_t cudaEventElapsedTime(float* ms, cudaEvent_t start, cudaEvent_t end) {
     LOCK;
     if (!start || !end || !start->cb || !end->cb) return fail(cudaErrorInvalidResourceHandle);
-    if (!eventDone(start) || !eventDone(end) || !start->ms.load() || !end->ms.load()) return cudaErrorNotReady;
+    if (!eventDone(start) || !eventDone(end)) return cudaErrorNotReady;
+    // Done on the GPU; the completion handler stamps the time a moment later.
+    while (!start->ms.load() || !end->ms.load()) {}
     *ms = (float)(end->ms.load() - start->ms.load());
     return cudaSuccess;
 }
@@ -524,6 +559,18 @@ cudaError_t cudaEventDestroy(cudaEvent_t e) {
 }
 
 // ---- device ----
+
+const char* cudaGetErrorName(cudaError_t e) {
+    switch (e) {
+#define NAME(x) case x: return #x;
+        NAME(cudaSuccess) NAME(cudaErrorInvalidValue) NAME(cudaErrorMemoryAllocation)
+        NAME(cudaErrorInvalidConfiguration) NAME(cudaErrorNoDevice) NAME(cudaErrorInvalidDevice)
+        NAME(cudaErrorInvalidKernelImage) NAME(cudaErrorInvalidResourceHandle) NAME(cudaErrorNotReady)
+        NAME(cudaErrorLaunchFailure)
+#undef NAME
+    }
+    return "cudaErrorUnknown";
+}
 
 const char* cudaGetErrorString(cudaError_t e) {
     switch (e) {
@@ -597,7 +644,69 @@ cudaError_t cudaGetDeviceProperties(cudaDeviceProp* p, int device) {
     p->minor = 0;
     p->multiProcessorCount = gpuCoreCount();
     p->maxThreadsPerMultiProcessor = 1024;
+    p->sharedMemPerMultiprocessor = dev.maxThreadgroupMemoryLength;
+    p->regsPerMultiprocessor = 65536;
+    p->memoryClockRate = 0;
+    p->memoryBusWidth = 0;
+    p->l2CacheSize = 0;
+    p->computeMode = cudaComputeModeDefault;
+    p->asyncEngineCount = 1;
     p->integrated = p->canMapHostMemory = p->unifiedAddressing = p->managedMemory = p->concurrentKernels = 1;
+    // CPU and GPU atomics on the same memory lose updates while a kernel runs
+    // (measured: systemWideAtomics sample), so CPU access must wait for a sync.
+    p->concurrentManagedAccess = 0;
+    p->pageableMemoryAccess = p->deviceOverlap = 1;
+    return cudaSuccess;
+}
+
+cudaError_t cudaDeviceGetAttribute(int* value, cudaDeviceAttr attr, int device) {
+    cudaDeviceProp p;
+    cudaError_t e = cudaGetDeviceProperties(&p, device);
+    if (e != cudaSuccess) return e;
+    switch (attr) {
+        case cudaDevAttrMaxThreadsPerBlock: *value = p.maxThreadsPerBlock; break;
+        case cudaDevAttrMaxBlockDimX: *value = p.maxThreadsDim[0]; break;
+        case cudaDevAttrMaxBlockDimY: *value = p.maxThreadsDim[1]; break;
+        case cudaDevAttrMaxBlockDimZ: *value = p.maxThreadsDim[2]; break;
+        case cudaDevAttrMaxGridDimX: *value = p.maxGridSize[0]; break;
+        case cudaDevAttrMaxGridDimY: *value = p.maxGridSize[1]; break;
+        case cudaDevAttrMaxGridDimZ: *value = p.maxGridSize[2]; break;
+        case cudaDevAttrMaxSharedMemoryPerBlock: *value = (int)p.sharedMemPerBlock; break;
+        case cudaDevAttrTotalConstantMemory: *value = (int)p.totalConstMem; break;
+        case cudaDevAttrWarpSize: *value = p.warpSize; break;
+        case cudaDevAttrMaxPitch: *value = INT32_MAX; break;
+        case cudaDevAttrMaxRegistersPerBlock: *value = p.regsPerBlock; break;
+        case cudaDevAttrClockRate: *value = p.clockRate; break;
+        case cudaDevAttrMultiProcessorCount: *value = p.multiProcessorCount; break;
+        case cudaDevAttrIntegrated: *value = p.integrated; break;
+        case cudaDevAttrCanMapHostMemory: *value = p.canMapHostMemory; break;
+        case cudaDevAttrComputeMode: *value = p.computeMode; break;
+        case cudaDevAttrConcurrentKernels: *value = p.concurrentKernels; break;
+        case cudaDevAttrMaxThreadsPerMultiProcessor: *value = p.maxThreadsPerMultiProcessor; break;
+        case cudaDevAttrAsyncEngineCount: *value = p.asyncEngineCount; break;
+        case cudaDevAttrUnifiedAddressing: *value = p.unifiedAddressing; break;
+        case cudaDevAttrComputeCapabilityMajor: *value = p.major; break;
+        case cudaDevAttrComputeCapabilityMinor: *value = p.minor; break;
+        case cudaDevAttrManagedMemory: *value = p.managedMemory; break;
+        case cudaDevAttrGpuOverlap: *value = p.deviceOverlap; break;
+        case cudaDevAttrPageableMemoryAccess: *value = p.pageableMemoryAccess; break;
+        case cudaDevAttrConcurrentManagedAccess: *value = p.concurrentManagedAccess; break;
+        default: return fail(cudaErrorInvalidValue);
+    }
+    return cudaSuccess;
+}
+
+cudaError_t cudaDeviceCanAccessPeer(int* can, int, int) {
+    *can = 0;  // a single GPU has no peers
+    return cudaSuccess;
+}
+
+cudaError_t cudaMemGetInfo(size_t* freeBytes, size_t* total) {
+    LOCK;
+    if (!init()) return fail(cudaErrorNoDevice);
+    *total = dev.recommendedMaxWorkingSetSize;
+    size_t used = dev.currentAllocatedSize;
+    *freeBytes = used < *total ? *total - used : 0;
     return cudaSuccess;
 }
 

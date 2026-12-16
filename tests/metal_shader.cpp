@@ -21,7 +21,7 @@ int main(int argc, char** argv) {
     cudaMemcpy(da, a.data(), n * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(db, b.data(), n * 4, cudaMemcpyHostToDevice);
 
-    silly_launch(k, dim3((n + 255) / 256), dim3(256), 0,
+    silly_launch(k, dim3((n + 255) / 256), dim3(256), 0, 0,
                  {silly_arg::of<const float*>(da), silly_arg::of<const float*>(db),
                   silly_arg::of<float*>(dc), silly_arg::of<unsigned>(n)});
     cudaMemcpy(c.data(), dc, n * 4, cudaMemcpyDeviceToHost);

@@ -11,7 +11,6 @@ flags are accepted and ignored. Other inputs (.cpp, .c, .o, .a) pass through.
 """
 import hashlib
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -112,29 +111,6 @@ def runtime_object(cxx):
     return obj
 
 
-def check_device_code(msl, cu, tmp):
-    """Compile each kernel's MSL now, so device errors are build errors."""
-    metal = shutil.which("xcrun") and subprocess.run(["xcrun", "-f", "metal"], capture_output=True).returncode == 0
-    if not metal:
-        print("sillynvcc: warning: Metal compiler not found, device code is checked at first launch", file=sys.stderr)
-        return
-    procs = []
-    for name, src in msl.items():
-        path = os.path.join(tmp, f"{name}.metal")
-        with open(path, "w") as f:
-            f.write(src)
-        procs.append((name, subprocess.Popen(["xcrun", "metal", "-c", path, "-o", os.devnull],
-                                             stderr=subprocess.PIPE, text=True)))
-    failed = False
-    for name, p in procs:
-        _, err = p.communicate()
-        if p.returncode:
-            failed = True
-            print(f"{cu}: error: kernel '{name}' failed to compile for Metal:\n{err}", file=sys.stderr)
-    if failed:
-        sys.exit(1)
-
-
 def main():
     o = parse(sys.argv[1:])
     if not o["inputs"]:
@@ -153,8 +129,7 @@ def main():
                 continue
             if ext == ".cu" or o["force_cu"]:
                 with open(src) as f:
-                    host, msl = sillycc.translate(f.read(), src)
-                check_device_code(msl, src, tmp)
+                    host = sillycc.compile_cu(f.read(), src)
                 cpp = os.path.join(tmp, f"{n}_{os.path.basename(src)}.cpp")
                 with open(cpp, "w") as f:
                     f.write(host)

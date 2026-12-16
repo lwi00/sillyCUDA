@@ -16,7 +16,9 @@ extern __shared__ array per kernel. Swap in libclang when these bite.
 import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
 
 BUILTIN_NAMES = ("threadIdx", "blockIdx", "blockDim", "gridDim")
 BUILTIN_ATTRS = ("thread_position_in_threadgroup", "threadgroup_position_in_grid",
@@ -254,7 +256,7 @@ def translate(src, path="input.cu"):
         kernels[name] = (params, used)
         msl[name] = PRELUDE + helpers_msl + kernel_msl(name, params, body, used, helpers)
         # One-line C string (JSON escapes are valid C++ here) so line numbers survive.
-        decl = f'static silly_kernel {name} = {{{json.dumps(msl[name], ensure_ascii=False)}, "{name}"}};'
+        decl = f'static silly_kernel {name} = {{{json.dumps(msl[name], ensure_ascii=False)}, "{name}", SILLY_LIB({name})}};'
         host += src[i:m.start()] + same_lines(src[m.start():bend], decl)
         i = bend
     host += src[i:]
@@ -276,17 +278,65 @@ def translate(src, path="input.cu"):
         packed = [f"silly_arg::of<{t}>({a})" for (t, _), a in zip(params, args)]
         packed += [f"silly_arg::sym({n})" for _, n, _ in used]
         smem = f"(size_t)({cfg[2]})" if len(cfg) > 2 else "0"
-        call = f"silly_launch({name}, dim3({cfg[0]}), dim3({cfg[1]}), {smem}, {{{', '.join(packed)}}})"
+        stream = f"(cudaStream_t)({cfg[3]})" if len(cfg) > 3 else "0"
+        call = f"silly_launch({name}, dim3({cfg[0]}), dim3({cfg[1]}), {smem}, {stream}, {{{', '.join(packed)}}})"
         out += host[i:m.start()] + same_lines(host[m.start():aend], call)
         i = aend
     header = f'#include "cuda_runtime.h"\n#line 1 {json.dumps(os.path.abspath(path))}\n'
     return header + out + host[i:], msl
 
 
+def build_metallibs(msl, where):
+    """Compile each kernel to a .metallib now: device errors become build errors
+    (like nvcc) and launches skip the MSL front end. Returns {name: bytes}, or
+    None without a Metal toolchain (kernels then compile at first launch)."""
+    if not msl:
+        return {}
+    if subprocess.run(["xcrun", "-f", "metal"], capture_output=True).returncode:
+        print(f"sillycc: warning: no Metal compiler, {where} kernels compile at first launch", file=sys.stderr)
+        return None
+    with tempfile.TemporaryDirectory(prefix="sillycc-") as tmp:
+        procs = {}
+        for name, src in msl.items():
+            base = os.path.join(tmp, name)
+            with open(base + ".metal", "w") as f:
+                f.write(src)
+            procs[name] = subprocess.Popen(["xcrun", "metal", base + ".metal", "-o", base + ".metallib"],
+                                           stderr=subprocess.PIPE, text=True)
+        libs, failed = {}, False
+        for name, p in procs.items():
+            _, err = p.communicate()
+            if p.returncode:
+                failed = True
+                print(f"{where}: error: kernel '{name}' failed to compile for Metal:\n{err}", file=sys.stderr)
+            else:
+                with open(os.path.join(tmp, name + ".metallib"), "rb") as f:
+                    libs[name] = f.read()
+    if failed:
+        sys.exit(1)
+    return libs
+
+
+def embed(host, libs):
+    """Put the compiled libraries (or none) in front of the translated host code."""
+    first, rest = host.split("\n", 1)
+    if not libs:
+        return f"{first}\n#define SILLY_LIB(n) nullptr, 0\n{rest}"
+    arrays = "".join(f"static const unsigned char __silly_lib_{n}[] = {{{','.join(map(str, b))}}};\n"
+                     for n, b in libs.items())
+    return f"{first}\n{arrays}#define SILLY_LIB(n) __silly_lib_##n, sizeof(__silly_lib_##n)\n{rest}"
+
+
+def compile_cu(src, path):
+    """Full .cu -> host C++ pipeline used by sillynvcc and CMake."""
+    host, msl = translate(src, path)
+    return embed(host, build_metallibs(msl, path))
+
+
 if __name__ == "__main__":
     if len(sys.argv) != 4 or sys.argv[2] != "-o":
         die("usage: sillycc.py input.cu -o output.cpp")
     with open(sys.argv[1]) as f:
-        host, _ = translate(f.read(), sys.argv[1])
+        host = compile_cu(f.read(), sys.argv[1])
     with open(sys.argv[3], "w") as f:
         f.write(host)

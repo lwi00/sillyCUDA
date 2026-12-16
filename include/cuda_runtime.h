@@ -26,6 +26,8 @@ enum cudaError_t {
     cudaErrorNoDevice = 100,
     cudaErrorInvalidDevice = 101,
     cudaErrorInvalidKernelImage = 200,
+    cudaErrorInvalidResourceHandle = 400,
+    cudaErrorNotReady = 600,
     cudaErrorLaunchFailure = 719,
 };
 
@@ -37,9 +39,14 @@ enum cudaMemcpyKind {
     cudaMemcpyDefault,
 };
 
-// ponytail: one in-order Metal queue backs every stream, so streams are
-// correct but never overlap. Real per-stream queues when concurrency matters.
+// Each stream is its own Metal queue; stream 0 is the legacy default stream,
+// which waits for (and is waited on by) every blocking stream.
 typedef struct CUstream_st* cudaStream_t;
+#define cudaStreamDefault 0x0
+#define cudaStreamNonBlocking 0x1
+#define cudaEventDefault 0x0
+#define cudaEventBlockingSync 0x1
+#define cudaEventDisableTiming 0x2
 typedef struct CUevent_st* cudaEvent_t;
 
 cudaError_t cudaMalloc(void** ptr, size_t size);
@@ -52,8 +59,9 @@ template <class T> cudaError_t cudaMallocHost(T** ptr, size_t size) { return cud
 template <class T> cudaError_t cudaHostAlloc(T** ptr, size_t size, unsigned) { return cudaMalloc((void**)ptr, size); }
 inline cudaError_t cudaFreeHost(void* ptr) { return cudaFree(ptr); }
 cudaError_t cudaMemcpy(void* dst, const void* src, size_t count, cudaMemcpyKind kind);
-inline cudaError_t cudaMemcpyAsync(void* d, const void* s, size_t n, cudaMemcpyKind k, cudaStream_t = 0) { return cudaMemcpy(d, s, n, k); }
+cudaError_t cudaMemcpyAsync(void* dst, const void* src, size_t count, cudaMemcpyKind kind, cudaStream_t stream = 0);
 cudaError_t cudaMemset(void* ptr, int value, size_t count);
+cudaError_t cudaMemsetAsync(void* ptr, int value, size_t count, cudaStream_t stream = 0);
 cudaError_t cudaDeviceSynchronize();
 cudaError_t cudaDeviceReset();
 cudaError_t cudaGetLastError();
@@ -77,18 +85,22 @@ cudaError_t cudaGetDeviceProperties(cudaDeviceProp* prop, int device);
 template <class T> cudaError_t cudaMemcpyToSymbol(T& sym, const void* src, size_t count, size_t offset = 0,
                                                   cudaMemcpyKind = cudaMemcpyHostToDevice) {
     if (offset + count > sizeof(T)) return cudaErrorInvalidValue;
-    cudaDeviceSynchronize();
     memcpy((char*)&sym + offset, src, count);
     return cudaSuccess;
 }
 
-inline cudaError_t cudaStreamCreate(cudaStream_t* s) { *s = nullptr; return cudaSuccess; }
-inline cudaError_t cudaStreamSynchronize(cudaStream_t) { return cudaDeviceSynchronize(); }
-inline cudaError_t cudaStreamDestroy(cudaStream_t) { return cudaSuccess; }
+cudaError_t cudaStreamCreateWithFlags(cudaStream_t* s, unsigned flags);
+inline cudaError_t cudaStreamCreate(cudaStream_t* s) { return cudaStreamCreateWithFlags(s, cudaStreamDefault); }
+cudaError_t cudaStreamSynchronize(cudaStream_t s);
+cudaError_t cudaStreamQuery(cudaStream_t s);
+cudaError_t cudaStreamWaitEvent(cudaStream_t s, cudaEvent_t e, unsigned flags = 0);
+cudaError_t cudaStreamDestroy(cudaStream_t s);
 
 cudaError_t cudaEventCreate(cudaEvent_t* e);
-cudaError_t cudaEventRecord(cudaEvent_t e, cudaStream_t = 0);
-inline cudaError_t cudaEventSynchronize(cudaEvent_t) { return cudaSuccess; }
+inline cudaError_t cudaEventCreateWithFlags(cudaEvent_t* e, unsigned) { return cudaEventCreate(e); }
+cudaError_t cudaEventRecord(cudaEvent_t e, cudaStream_t s = 0);
+cudaError_t cudaEventSynchronize(cudaEvent_t e);
+cudaError_t cudaEventQuery(cudaEvent_t e);
 cudaError_t cudaEventElapsedTime(float* ms, cudaEvent_t start, cudaEvent_t end);
 cudaError_t cudaEventDestroy(cudaEvent_t e);
 
@@ -96,6 +108,8 @@ cudaError_t cudaEventDestroy(cudaEvent_t e);
 struct silly_kernel {
     const char* msl;   // Metal Shading Language source
     const char* name;  // kernel function name
+    const unsigned char* lib = nullptr;  // precompiled .metallib (optional, preferred)
+    size_t lib_size = 0;
     void* pso = nullptr;  // cached MTLComputePipelineState
 };
 
@@ -109,4 +123,5 @@ struct silly_arg {
     template <class T> static silly_arg sym(const T& v) { return {&v, sizeof(T), false}; }
 };
 
-void silly_launch(silly_kernel& k, dim3 grid, dim3 block, size_t shared_bytes, std::initializer_list<silly_arg> args);
+void silly_launch(silly_kernel& k, dim3 grid, dim3 block, size_t shared_bytes, cudaStream_t stream,
+                  std::initializer_list<silly_arg> args);

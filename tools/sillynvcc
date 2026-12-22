@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""sillynvcc: an nvcc-style driver for sillyCUDA.
+
+    sillynvcc vectorAdd.cu -o vectorAdd        # build
+    sillynvcc vectorAdd.cu -o vectorAdd -run   # build and run
+    sillynvcc -c kernels.cu -o kernels.o       # compile only
+    sillynvcc -fatbin kernels.cu -o k.fatbin   # driver-API module (cuModuleLoad)
+
+.cu files go through sillycc; their kernels are compiled by the Metal compiler
+at build time so device-code errors show up here, like nvcc. GPU-architecture
+flags are accepted and ignored. Other inputs (.cpp, .c, .o, .a) pass through.
+"""
+import hashlib
+import os
+import subprocess
+import sys
+import tempfile
+
+TOOLS = os.path.dirname(os.path.realpath(__file__))
+ROOT = os.path.dirname(TOOLS)
+sys.path.insert(0, TOOLS)
+import sillycc  # noqa: E402
+
+INCLUDE = os.path.join(ROOT, "include")
+RUNTIME = [os.path.join(ROOT, "src", n) for n in ("runtime.mm", "driver.mm", "driver_abi.mm", "gl_interop.mm", "cublas.mm")]
+FRAMEWORKS = ["-framework", "Metal", "-framework", "Foundation", "-framework", "IOKit", "-framework", "OpenGL", "-framework", "Accelerate", "-framework", "MetalPerformanceShaders"]
+# Linux GL libraries a CUDA build passes, as macOS frameworks.
+GL_LIBS = {"-lGL": ["-framework", "OpenGL"], "-lGLU": ["-framework", "OpenGL"], "-lglut": ["-framework", "GLUT"]}
+# Flags that only matter to NVIDIA toolchains. Value-taking ones also eat their next arg.
+IGNORED_WITH_VALUE = {"-arch", "--gpu-architecture", "-gencode", "--generate-code", "-code", "--gpu-code",
+                      "-ccbin", "--compiler-bindir", "-Xptxas", "--ptxas-options", "-maxrregcount", "-t", "--threads"}
+IGNORED_PREFIXES = ("-arch=", "--gpu-architecture=", "-gencode=", "--generate-code=", "-code=", "-ccbin=",
+                    "-maxrregcount=", "-Xptxas=", "--ptxas-options=", "--expt-", "-lineinfo", "--use_fast_math",
+                    "-use_fast_math", "-rdc", "--relocatable-device-code", "-Wno-deprecated-gpu-targets", "-m64",
+                    "-cudart", "--cudart", "-lcudart", "-lcuda", "-lnvrtc", "-lcublas", "-lcublasLt", "-G", "--resource-usage", "-t=", "--threads=")
+WITH_VALUE = {"-o", "-I", "-D", "-U", "-L", "-l", "-x", "-Xcompiler", "-Xlinker", "-include", "-std"}
+
+
+def die(msg):
+    sys.exit(f"sillynvcc: {msg}")
+
+
+def run(cmd):
+    if os.environ.get("SILLYNVCC_VERBOSE"):
+        print("+", " ".join(cmd), file=sys.stderr)
+    r = subprocess.run(cmd)
+    if r.returncode:
+        sys.exit(r.returncode)
+
+
+def parse(argv):
+    o = dict(out=None, compile_only=False, module=False, run=False, run_args=[], inputs=[], flags=[], link=[], force_cu=False)
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        val = lambda: argv[i + 1] if i + 1 < len(argv) else die(f"{a} needs a value")  # noqa: E731
+        if a in IGNORED_WITH_VALUE:
+            i += 2
+            continue
+        if a.startswith(IGNORED_PREFIXES):
+            i += 1
+            continue
+        if a in ("-c", "--compile"):
+            o["compile_only"] = True
+        elif a in ("-fatbin", "--fatbin", "-cubin", "--cubin", "-ptx", "--ptx"):
+            o["module"] = True  # driver-API module: kernels only, loaded with cuModuleLoad*
+        elif a in ("-run", "--run"):
+            o["run"] = True
+        elif a in ("-run-args", "--run-args"):
+            o["run_args"] += val().split(",")
+            i += 1
+        elif a in WITH_VALUE:
+            v = val()
+            i += 1
+            if a == "-o":
+                o["out"] = v
+            elif a == "-x":
+                o["force_cu"] = v == "cu"
+            elif a == "-Xcompiler":
+                o["flags"] += v.split(",")
+            elif a == "-Xlinker":
+                o["link"] += ["-Xlinker", v]
+            elif a in ("-L", "-l"):
+                o["link"] += GL_LIBS.get(a + v, [a + v])
+            elif a == "-std":
+                o["flags"].append(f"-std={v}")
+            else:
+                o["flags"] += [a, v]
+        elif a.startswith("-o") and len(a) > 2:
+            o["out"] = a[2:]
+        elif a == "-framework":
+            o["link"] += [a, val()]
+            i += 1
+        elif a.startswith(("-L", "-l")):
+            o["link"] += GL_LIBS.get(a, [a])
+        elif a.startswith("-Xcompiler="):
+            o["flags"] += a.split("=", 1)[1].split(",")
+        elif a.startswith("-"):
+            o["flags"].append(a)  # -O2, -g, -DFOO, -Ipath, -std=c++17, -Wall, ...
+        else:
+            o["inputs"].append(a)
+        i += 1
+    return o
+
+
+def runtime_library(cxx):
+    """Build the runtime + driver API archive once per source/header version and
+    reuse it. An archive (not objects) so programs that define their own driver
+    entry points, like dlopen shims, link only the parts they use, as with nvcc."""
+    tools = os.path.join(ROOT, "tools")
+    h = hashlib.sha1(tools.encode())
+    for p in (*RUNTIME, *(os.path.join(INCLUDE, n) for n in ("cuda_runtime.h", "cuda.h", "nvrtc.h", "cuda_gl_interop.h", "cublas_v2.h"))):
+        with open(p, "rb") as f:
+            h.update(f.read())
+    cache = os.path.expanduser("~/Library/Caches/sillycuda")
+    lib = os.path.join(cache, f"libsillycuda-{h.hexdigest()[:16]}.a")
+    if not os.path.exists(lib):
+        os.makedirs(cache, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="sillynvcc-rt-") as tmp:
+            objs = [os.path.join(tmp, os.path.basename(src)[:-3] + ".o") for src in RUNTIME]
+            for src, obj in zip(RUNTIME, objs):
+                run([cxx, "-x", "objective-c++", "-std=c++17", "-O2", "-fobjc-arc", "-I", INCLUDE,
+                     f'-DSILLY_TOOLS_DIR="{tools}"', "-c", src, "-o", obj])
+            tmplib = os.path.join(tmp, "lib.a")
+            run(["libtool", "-static", "-o", tmplib, *objs])
+            os.replace(tmplib, lib)  # atomic: concurrent builds never see a half-written archive
+    return lib
+
+
+def openmp(o):
+    """Apple clang has no -fopenmp driver flag or bundled runtime: use Homebrew's libomp."""
+    if "-fopenmp" not in o["flags"] and "-lgomp" not in o["link"]:
+        return
+    prefix = next((p for p in ("/opt/homebrew/opt/libomp", "/usr/local/opt/libomp") if os.path.isdir(p)), None)
+    if not prefix:  # the spec's serial stub routines: correct, one thread
+        print("sillynvcc: warning: libomp not found (brew install libomp); OpenMP code runs on one thread",
+              file=sys.stderr)
+        o["flags"] = [f for f in o["flags"] if f != "-fopenmp"] + ["-I", os.path.join(INCLUDE, "openmp_serial")]
+        o["link"] = [f for f in o["link"] if f != "-lgomp"]
+        return
+    o["flags"] = [f for f in o["flags"] if f != "-fopenmp"] + ["-Xpreprocessor", "-fopenmp", "-I", prefix + "/include"]
+    o["link"] = [f for f in o["link"] if f != "-lgomp"] + ["-L", prefix + "/lib", "-lomp"]
+
+
+def main():
+    o = parse(sys.argv[1:])
+    if not o["inputs"]:
+        die("no input files")
+    openmp(o)
+    if o["module"]:
+        if len(o["inputs"]) != 1:
+            die("-fatbin/-cubin/-ptx take a single .cu input")
+        src = o["inputs"][0]
+        with open(src) as f:
+            mod = sillycc.module(f.read(), src)
+        with open(o["out"] or os.path.splitext(os.path.basename(src))[0] + ".fatbin", "w") as f:
+            f.write(mod)
+        return
+    fl = o["flags"]  # -I dirs: device code in headers found there gets translated too
+    sillycc.INCLUDE_DIRS = [fl[i + 1] for i in range(len(fl) - 1) if fl[i] == "-I"] + \
+                           [f[2:] for f in fl if f.startswith("-I") and len(f) > 2]
+    cxx = os.environ.get("CXX", "clang++")
+    base = ["-std=c++17", "-I", INCLUDE, "-D__CUDACC__", "-D__NVCC__"]
+    if any(f.startswith("-std=") for f in o["flags"]):
+        base = base[1:]
+
+    with tempfile.TemporaryDirectory(prefix="sillynvcc-") as tmp:
+        objects = []
+        for n, src in enumerate(o["inputs"]):
+            ext = os.path.splitext(src)[1]
+            if ext in (".o", ".a", ".dylib"):
+                objects.append(src)
+                continue
+            if ext == ".cu" or o["force_cu"]:
+                with open(src) as f:
+                    host = sillycc.compile_cu(f.read(), src)
+                cpp = os.path.join(tmp, f"{n}_{os.path.basename(src)}.cpp")
+                with open(cpp, "w") as f:
+                    f.write(host)
+                # The translation lives in tmp: "local.h" still resolves next to the .cu, as with nvcc.
+                lang, path = ["-iquote", os.path.dirname(os.path.abspath(src)), "-x", "c++"], cpp
+            elif ext == ".c":  # host C, as nvcc compiles it (clang++ would treat it as C++)
+                lang, path = ["-x", "c"], src
+            else:
+                lang, path = [], src
+            if o["compile_only"]:
+                if len(o["inputs"]) > 1 and o["out"]:
+                    die("-c with -o takes a single input")
+                obj = o["out"] or os.path.splitext(os.path.basename(src))[0] + ".o"
+            else:
+                obj = os.path.join(tmp, f"{n}.o")
+            std = [f for f in base if not f.startswith("-std=c++")] if ext == ".c" else base
+            run([cxx, *std, *o["flags"], *lang, "-c", path, "-o", obj])
+            objects.append(obj)
+        if o["compile_only"]:
+            return
+
+        out = o["out"] or "a.out"
+        run([cxx, *objects, runtime_library(cxx), *FRAMEWORKS, *o["link"], "-o", out])
+
+    if o["run"]:
+        exe = out if os.path.dirname(out) else os.path.join(".", out)
+        sys.exit(subprocess.run([exe, *o["run_args"]]).returncode)
+
+
+if __name__ == "__main__":
+    main()

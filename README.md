@@ -13,58 +13,61 @@ This project is primarily an educational journey into GPU architecture, driver d
 
 > **Read the full introduction story on Medium:** > [Introducing sillyCUDA: My Quest to Learn CUDA as a Mac Enjoyer](https://medium.com/@doidylouis/introducing-sillycuda-my-quest-to-learn-cuda-as-a-mac-enjoyer-38a28dc725d4)
 
-## 🏗 Architecture
+## ✨ Highlights
 
-sillyCUDA operates by mimicking the CUDA C API and translating logic in real-time. The architecture consists of three main components:
+- **Unmodified CUDA source.** `tools/sillynvcc` is an nvcc-style driver: `sillynvcc vectorAdd.cu -o vectorAdd -run`.
+- **Runtime and driver APIs.** Memory, streams, events, textures, IPC, NVRTC, PTX JIT, and a drop-in `libcuda.dylib`.
+- **Kernel features.** Shared memory, atomics, warp shuffles and votes, templates, cooperative groups, `printf`/`assert`, fp16.
+- **cuBLAS subset.** `cublasSgemm` runs on Metal Performance Shaders at ~2.8 TFLOP/s on an M4.
+- **Tested against NVIDIA's own samples.** 32 of the 37 intro samples, and 21 of the other 133, build and pass unmodified.
 
-1. **The Runtime (`cuda_runtime_api`)**: 
-   - Intercepts standard calls like `cudaMalloc` and `cudaLaunchKernel`.
-   - Manages memory allocation via `MTLBuffer` instead of NVIDIA drivers.
-2. **The Translator**: 
-   - Parses CUDA kernels (C++ dialect).
-   - Generates an Abstract Syntax Tree (AST).
-   - Transpiles logic into valid **Metal Shading Language (MSL)**.
-3. **The Metal Backend**: 
-   - Handles the execution pipeline on Apple Silicon.
-   - Manages command queues and compute states.
+## 🚀 Quick start
 
-## 🚀 Status & Roadmap
-
-Currently, the project is in the **initial development phase**.
-
-- **Phase 1:** Mastering GPU Architecture & Basics (Vector Add, Matrix Mult).
-- **Phase 2:** Native Metal reimplementation of CUDA concepts.
-- **Phase 3 (Current Goal):** The "Vertical Slice" — getting a standard Vector Addition CUDA program to compile and run on macOS without modifying source code.
-
-### Scope & Limitations (v1.0 Goals)
-
-| Feature | Status |
-| :--- | :--- |
-| Basic memory management (`malloc`, `memcpy`) | ✅ Planned |
-| Kernel launches | ✅ Planned |
-| Simple math operations | ✅ Planned |
-| Texture memory | ❌ Out of scope |
-| Advanced shared memory | ❌ Out of scope |
-| Highly optimized cuBLAS libraries | ❌ Out of scope |
-
-**Target Performance:** ~50% of native Metal execution speed.
-
-## 🛠 Building & Installation
-
-*Requirements: macOS 13+, Xcode Command Line Tools, CMake.*
+*Requirements: macOS 13+ on Apple Silicon, Xcode Command Line Tools (with the Metal toolchain), CMake 3.20+, Python 3.*
 
 ```bash
-# Clone the repository
-git clone [https://github.com/lwi00/sillyCUDA.git](https://github.com/lwi00/sillyCUDA.git)
+git clone https://github.com/lwi00/sillyCUDA.git
 cd sillyCUDA
+cmake -S . -B build && cmake --build build
+ctest --test-dir build --output-on-failure
 
-# Create build directory
-mkdir build && cd build
-
-# Configure and build
-cmake ..
-make
+tools/sillynvcc tests/vector_add_sample.cu -o build/vectorAdd -run
 ```
+
+## 🏗 How it works
+
+1. **The translator** (`tools/sillycc.py`) splits each `.cu` file into host C++ and Metal Shading Language kernels. The Metal compiler checks the kernels at build time.
+2. **The runtime** (`src/`) implements the CUDA runtime and driver APIs on Metal, using Apple Silicon's unified memory: a device pointer is just the address of a Metal buffer.
+3. **The device library** (`tools/silly_device.metal`) provides CUDA's built-ins (atomics, warp functions, cooperative groups, `printf`, fp16, textures) in Metal.
+
+## 📚 Documentation
+
+| Doc | Contents |
+| :--- | :--- |
+| [docs/usage.md](docs/usage.md) | Building, `sillynvcc` flags, CMake, `libcuda.dylib`, environment variables, benchmarks, troubleshooting |
+| [docs/architecture.md](docs/architecture.md) | How the translator and runtime work |
+| [docs/compatibility.md](docs/compatibility.md) | Supported features, limitations, NVIDIA sample results |
+| [CHANGELOG.md](CHANGELOG.md) | What changed |
+
+## ⚠️ Limitations
+
+Some CUDA features can't be built on Metal:
+- **fp64:** Apple GPUs have no double precision.
+- **Grid-wide sync and cooperative launch:** Metal doesn't guarantee that all blocks are resident at once.
+- **Virtual memory management:** Metal can't map memory at chosen addresses.
+- **Multiple GPUs:** there is only one.
+
+Also not supported: NVIDIA's libraries beyond the cuBLAS subset (cuFFT, cuRAND, Thrust…), tensor cores, inline PTX, and CUDA Graphs (not yet). See [docs/compatibility.md](docs/compatibility.md).
+
+## 📊 Performance
+
+Results on an M4 Mac mini, from `bench/bench.cu`, compared with native MLX:
+
+| | sillyCUDA | MLX |
+| :--- | ---: | ---: |
+| Memory bandwidth (copy) | ~94 GB/s | ~81 GB/s |
+| Launch + sync round trip | ~97 µs | ~178 µs |
+| SGEMM (`cublasSgemm` vs `mx.matmul`) | ~2.8 TFLOP/s | ~3.0 TFLOP/s |
 
 ## 🤝 Contributing
 This is an open journey! Whether you are a student learning compilers, a graphics engineer, contributions are welcome.

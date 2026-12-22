@@ -1,0 +1,3 @@
+// sillyCUDA: cuda::atomic_ref is provided on the device by sillycc (tools/silly_device.metal).
+#pragma once
+namespace cuda {}
